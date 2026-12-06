@@ -1,0 +1,251 @@
+{
+ "machine": "Intel64 Family 6 Model 198 Stepping 2, GenuineIntel",
+ "python": "3.12.10",
+ "lxsrc": "LXSRC 1.1.0, float64 transforms, paths: generic sse2 avx2",
+ "lxsrc_auto_path": "avx2",
+ "numpy": "2.4.4",
+ "clips": 10,
+ "results": {
+  "LXSRC f64 short | 44100->48000": {
+   "music_snr_db_min": 152.26518311549205,
+   "music_snr_db_mean": 152.9088666062301,
+   "music_snr18k_db_min": 152.7242482773177,
+   "music_snr18k_db_mean": 153.3660700743183,
+   "lag": [
+    0
+   ],
+   "tone_snr_db": 149.04623293809607,
+   "tone_lag": 0,
+   "bw_0.1dB_hz": 21166.236,
+   "x_realtime": 2158.576202347094
+  },
+  "LXSRC f64 short | 48000->44100": {
+   "music_snr_db_min": 151.9002287921393,
+   "music_snr_db_mean": 152.53949788575525,
+   "music_snr18k_db_min": 152.36302374269204,
+   "music_snr18k_db_mean": 152.9965616733607,
+   "lag": [
+    0
+   ],
+   "tone_snr_db": 149.2106851177743,
+   "tone_lag": 0,
+   "alias_db": -137.75593154198043,
+   "bw_0.1dB_hz": 21166.236,
+   "x_realtime": 2004.704371873641
+  },
+  "LXSRC f64 short | 48000->96000": {
+   "music_snr_db_min": 155.2164282324969,
+   "music_snr_db_mean": 155.89974698167617,
+   "music_snr18k_db_min": 155.712341305151,
+   "music_snr18k_db_mean": 156.36501402807295,
+   "lag": [
+    0
+   ],
+   "tone_snr_db": 150.28507390965487,
+   "tone_lag": 0,
+   "bw_0.1dB_hz": 21478.86,
+   "x_realtime": 1573.886082140479
+  },
+  "LXSRC f64 short | 96000->48000": {
+   "music_snr_db_min": 152.24401316536063,
+   "music_snr_db_mean": 152.8968432839371,
+   "music_snr18k_db_min": 152.72581516167023,
+   "music_snr18k_db_mean": 153.35843004641103,
+   "lag": [
+    0
+   ],
+   "tone_snr_db": 151.72819188745717,
+   "tone_lag": 0,
+   "alias_db": -152.51151192208235,
+   "bw_0.1dB_hz": 21478.86,
+   "x_realtime": 1934.716225842466
+  },
+  "LXSRC f64 max | 44100->48000": {
+   "music_snr_db_min": 152.27343311958745,
+   "music_snr_db_mean": 152.90699024858083,
+   "music_snr18k_db_min": 152.73140097930278,
+   "music_snr18k_db_mean": 153.3619819586641,
+   "lag": [
+    0
+   ],
+   "tone_snr_db": 148.98608081227843,
+   "tone_lag": 0,
+   "bw_0.1dB_hz": 21992.6975625,
+   "x_realtime": 1253.606730876427
+  },
+  "LXSRC f64 max | 48000->44100": {
+   "music_snr_db_min": 151.90415949280936,
+   "music_snr_db_mean": 152.53741346908524,
+   "music_snr18k_db_min": 152.3597159487979,
+   "music_snr18k_db_mean": 152.9942472699269,
+   "lag": [
+    0
+   ],
+   "tone_snr_db": 149.15531823794493,
+   "tone_lag": 0,
+   "alias_db": -150.2403288474271,
+   "bw_0.1dB_hz": 21992.6975625,
+   "x_realtime": 1234.0219862024935
+  },
+  "LXSRC f64 max | 48000->96000": {
+   "music_snr_db_min": 155.41857798863387,
+   "music_snr_db_mean": 156.2725774554415,
+   "music_snr18k_db_min": 155.91354138989948,
+   "music_snr18k_db_mean": 156.83014097347615,
+   "lag": [
+    0
+   ],
+   "tone_snr_db": 150.21095574670073,
+   "tone_lag": 0,
+   "bw_0.1dB_hz": 23937.629999999997,
+   "x_realtime": 550.298674578947
+  },
+  "LXSRC f64 max | 96000->48000": {
+   "music_snr_db_min": 152.37214419805625,
+   "music_snr_db_mean": 153.13156342660403,
+   "music_snr18k_db_min": 152.84740477685457,
+   "music_snr18k_db_mean": 153.64560634432502,
+   "lag": [
+    0
+   ],
+   "tone_snr_db": 151.74218906653306,
+   "tone_lag": 0,
+   "alias_db": -154.63405965673888,
+   "bw_0.1dB_hz": 23937.629999999997,
+   "x_realtime": 376.7599398982909
+  },
+  "scipy resample_poly | 44100->48000": {
+   "music_snr_db_min": 59.613438598108615,
+   "music_snr_db_mean": 63.88393610539904,
+   "music_snr18k_db_min": 63.01704100765002,
+   "music_snr18k_db_mean": 65.55068916027685,
+   "lag": [
+    0
+   ],
+   "tone_snr_db": 59.164625929813326,
+   "tone_lag": 0,
+   "bw_0.1dB_hz": 18907.2410625,
+   "x_realtime": 1188.6036680128411
+  },
+  "scipy resample_poly | 48000->44100": {
+   "music_snr_db_min": 60.194690794235484,
+   "music_snr_db_mean": 64.94574557531827,
+   "music_snr18k_db_min": 63.07333468139951,
+   "music_snr18k_db_mean": 66.8578700733921,
+   "lag": [
+    0
+   ],
+   "tone_snr_db": 60.04951077784061,
+   "tone_lag": 0,
+   "alias_db": -9.690904009726735,
+   "bw_0.1dB_hz": 18907.2410625,
+   "x_realtime": 1153.0722649638847
+  },
+  "scipy resample_poly | 48000->96000": {
+   "music_snr_db_min": 66.35698260700156,
+   "music_snr_db_mean": 70.04338736024896,
+   "music_snr18k_db_min": 66.3602675499658,
+   "music_snr18k_db_mean": 70.05918245607387,
+   "lag": [
+    0
+   ],
+   "tone_snr_db": 59.876113659273074,
+   "tone_lag": 0,
+   "bw_0.1dB_hz": 20579.31,
+   "x_realtime": 597.5262414446494
+  },
+  "scipy resample_poly | 96000->48000": {
+   "music_snr_db_min": 66.35698618308336,
+   "music_snr_db_mean": 70.04338648197255,
+   "music_snr18k_db_min": 66.36027112717356,
+   "music_snr18k_db_mean": 70.05918147693424,
+   "lag": [
+    0
+   ],
+   "tone_snr_db": 61.74210515991789,
+   "tone_lag": 0,
+   "alias_db": -17.016710868053956,
+   "bw_0.1dB_hz": 20579.31,
+   "x_realtime": 711.1127966755919
+  },
+  "torchaudio default | 44100->48000": {
+   "music_snr_db_min": 45.04380948816468,
+   "music_snr_db_mean": 54.65879699607698,
+   "music_snr18k_db_min": 54.29427534334338,
+   "music_snr18k_db_mean": 61.1378823978521,
+   "lag": [
+    0
+   ],
+   "tone_snr_db": 36.314454513004534,
+   "tone_lag": 0,
+   "bw_0.1dB_hz": 0.0,
+   "x_realtime": 1844.1734872651928
+  },
+  "torchaudio default | 48000->44100": {
+   "music_snr_db_min": 45.25695863826361,
+   "music_snr_db_mean": 54.95546562550413,
+   "music_snr18k_db_min": 54.32034234017671,
+   "music_snr18k_db_mean": 61.526333751303426,
+   "lag": [
+    0
+   ],
+   "tone_snr_db": 37.755017619008854,
+   "tone_lag": 0,
+   "alias_db": -8.289481102306418,
+   "bw_0.1dB_hz": 0.0,
+   "x_realtime": 1787.8852890308035
+  },
+  "torchaudio default | 48000->96000": {
+   "music_snr_db_min": 54.82711304693901,
+   "music_snr_db_mean": 62.39408038015871,
+   "music_snr18k_db_min": 64.66074837183764,
+   "music_snr18k_db_mean": 66.37250521475964,
+   "lag": [
+    0
+   ],
+   "tone_snr_db": 36.311977582109066,
+   "tone_lag": 0,
+   "bw_0.1dB_hz": 0.0,
+   "x_realtime": 809.8237015815087
+  },
+  "torchaudio default | 96000->48000": {
+   "music_snr_db_min": 54.82711153866422,
+   "music_snr_db_mean": 62.39406854396681,
+   "music_snr18k_db_min": 64.6607479430967,
+   "music_snr18k_db_mean": 66.37248938884298,
+   "lag": [
+    0
+   ],
+   "tone_snr_db": 37.77604121035981,
+   "tone_lag": 0,
+   "alias_db": -14.59003994519053,
+   "bw_0.1dB_hz": 0.0,
+   "x_realtime": 864.1125421903929
+  }
+ },
+ "scipy": "1.17.1",
+ "soxr": "1.0.0",
+ "libsoxr": "0.1.3-14-ga66f3ee",
+ "resampy": "0.4.3",
+ "torch": "2.11.0+cu128",
+ "torchaudio": "2.11.0+cu128",
+ "ffmpeg": "ffmpeg version 8.1-full_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+ "latency_ms": {
+  "LXSRC default 44100->48000": 333.968253968254,
+  "LXSRC short 44100->48000": 26.666666666666668,
+  "soxr HQ 44100->48000": 6.712018140589569,
+  "soxr VHQ 44100->48000": 4.716553287981859,
+  "LXSRC default 48000->44100": 334.0,
+  "LXSRC short 48000->44100": 27.0,
+  "soxr HQ 48000->44100": 5.0,
+  "soxr VHQ 48000->44100": 23.0,
+  "LXSRC default 48000->96000": 239.0,
+  "LXSRC short 48000->96000": 5.0,
+  "soxr HQ 48000->96000": 5.0,
+  "soxr VHQ 48000->96000": 14.0,
+  "LXSRC default 96000->48000": 239.0,
+  "LXSRC short 96000->48000": 5.0,
+  "soxr HQ 96000->48000": 5.0,
+  "soxr VHQ 96000->48000": 14.0
+ }
+}

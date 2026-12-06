@@ -1,0 +1,17 @@
+# build output and binaries
+build/
+*.o
+*.obj
+*.a
+*.lib
+*.exe
+*.dll
+*.so
+*.dylib
+*.pdb
+__pycache__/
+# old copies and replaced files stay on disk, not in the repository
+archiv/
+# raw audio never belongs here
+*.f32
+*.wav
