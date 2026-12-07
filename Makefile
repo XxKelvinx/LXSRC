@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# LXSRC 1.3.0 - plain Makefile (GCC or Clang, x86-64 / AArch64 / anything else with the generic path).
+# LXSRC 1.3.1 - plain Makefile (GCC or Clang, x86-64 / AArch64 / anything else with the generic path).
 #
 #   make              library, self test, benchmark, the lxsrc tool, double precision -> build/f64/
 #   make PREC=f32     the same with single-precision transforms (-DLXSRC_F32) -> build/f32/
@@ -13,7 +13,7 @@
 # The default flags keep IEEE semantics: no -ffast-math and -ffp-contract=off. Both are required for the
 # bit-identity guarantee (FMA contraction would change the rounding of a*b+c).
 
-VERSION := 1.3.0
+VERSION := 1.3.1
 
 ifeq ($(origin CC),default)
 CC      := gcc

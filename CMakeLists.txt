@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.16)
-project(lxsrc VERSION 1.3.0 LANGUAGES C)
+project(lxsrc VERSION 1.3.1 LANGUAGES C)
 
 option(LXSRC_F32 "Single-precision transforms (faster, about 135 dB)" OFF)
 option(LXSRC_GENERIC_ONLY "Build only the portable C path (no SIMD variants)" OFF)
@@ -89,6 +89,8 @@ if(LXSRC_BUILD_TOOL)
     target_compile_options(lxsrc_tool PRIVATE -ffp-contract=off -Wall -Wextra)
   endif()
   if(MSVC)
+    # lxsrc.exe and lxsrc.dll would both write lxsrc.pdb into the same directory (shared Debug builds).
+    set_target_properties(lxsrc_tool PROPERTIES PDB_NAME lxsrc_tool)
     target_compile_definitions(lxsrc_tool PRIVATE _CRT_SECURE_NO_WARNINGS)
     target_compile_definitions(lxio_fuzz PRIVATE _CRT_SECURE_NO_WARNINGS)
   endif()

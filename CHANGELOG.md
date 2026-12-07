@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.3.1 - 2026-12-07
+
+### Build
+- CMake with MSVC: the tool `lxsrc.exe` now writes `lxsrc_tool.pdb`. Before, in a shared build
+  (`-DBUILD_SHARED_LIBS=ON`, Debug or RelWithDebInfo) it and `lxsrc.dll` wrote the same `lxsrc.pdb`.
+- Checked with Visual Studio 2022 (MSVC 19.44, CMake generator "Visual Studio 17 2022", x64), Release and
+  Debug, static and shared, also `LXSRC_F32` and `LXSRC_GENERIC_ONLY`, and with plain `cl` as the README
+  describes: every target builds without warnings, the self test passes (all golden hashes, including mono),
+  `tests/check_readers.py` passes with the MSVC tool, and the tool's output is bit-identical to the GCC build
+  (44.1 -> 48 kHz and 96 -> 44.1 kHz, mono and stereo, every profile).
+- README: the MSVC build commands, including `shell32.lib` for the tool.
+
+### Unchanged
+- Library code and output bits; only the version (1.3.1) changes in `lxsrc_build_info()`.
+
 ## 1.3.0 - 2026-12-07
 
 ### Mono

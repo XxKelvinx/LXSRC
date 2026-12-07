@@ -593,7 +593,16 @@ make shared     # lxsrc.dll / liblxsrc.so
 make fast       # opt-in: -march=native -ffast-math, not bit-identical
 ```
 
-MSVC works too (`cl /O2 /std:c11 /fp:precise`, with `/arch:AVX2` for `src/lx_kern_avx2.c` only).
+MSVC (Visual Studio 2022) works too, with CMake:
+
+```
+cmake -S . -B build/msvc -G "Visual Studio 17 2022" -A x64
+cmake --build build/msvc --config Release        # or Debug
+ctest --test-dir build/msvc -C Release
+```
+
+or by hand: `cl /O2 /std:c11 /fp:precise` for every file, with `/arch:AVX2` added for `src/lx_kern_avx2.c` only;
+the tool also needs `shell32.lib`.
 
 To build it into another project, compile the eight files in `src/` with your flags, plus `-mavx2` (GCC/Clang)
 or `/arch:AVX2` (MSVC) for `lx_kern_avx2.c` only. Do not compile the whole project with `-mavx2`; the dispatch
@@ -635,7 +644,8 @@ What "bit-identical" means here, and how it is checked:
   with every path; GCC at `-O0` and with vectorisation switched off; AArch64 with GCC 14.2 and glibc (NEON
   and generic-only builds), run under qemu-user. Both the double and the float build. The 14 hashes of the
   float32 API are the same in 1.1.0, 1.2.0 and 1.3.0, and so are all hashes of 1.2.0 in 1.3.0. The mono hashes
-  were checked on x86-64 with GCC 16.1 (generic, SSE2, AVX2) and on AArch64 under qemu (NEON and generic-only).
+  were checked on x86-64 with GCC 16.1 and MSVC 19.44 (generic, SSE2, AVX2) and on AArch64 under qemu (NEON and
+  generic-only).
 - Without `-ffp-contract=off`, the float32 build gives different bits (I checked: 0 of 14 hashes match with
   FMA contraction on AVX2). The double build happened to stay identical in that test because its 1-ulp
   differences in double rarely survive the rounding to float32 output, but that is luck, not a guarantee.
