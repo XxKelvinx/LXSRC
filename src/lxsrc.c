@@ -7,6 +7,7 @@
  *   Y[k] = H(|k|) Z[k]  for |k| < K, else 0            (Nyquist bin exactly 0)
  *   y    = IDFT_Nout(Y) / Nin                          (1/Nin folded into w)
  * The map is real-linear, so Re (left) and Im (right) stay separate.
+ * Mono (1.3) computes one real channel with half-length transforms instead (see block_mono()).
  * H is a Planck taper between fp and fn = min(fs)/2. It is C-infinity, so its time kernel decays faster than any
  * power; the guard only has to cover its effective length. w = 1 in the core and the inner half of the guard,
  * a Hann edge only in the outer half. */
@@ -15,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <stddef.h>
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -62,17 +64,42 @@ typedef lxfft_real real;
 
 struct lxsrc {
     long p, q, Nin, Nout, Gi, Go, Li, Lo, K;
-    real *w2, *Hp2, *Hn2;               /* tables duplicated per channel -> plain element-wise loops */
+    real *w2, *Hp2, *Hn2;               /* tables duplicated per channel -> plain element-wise loops (mono: w2 once) */
+    real *tf, *tb;                      /* mono only: split twiddles e^{-2 pi i k/Nin} (k < K), e^{+2 pi i k/Nout} (k < Nout/2) */
     real *zi, *zo, *wk;                 /* work buffers (streaming), wk = FFT scratch */
     fftplan fw, bw;
     const lx_kernels *kern;
     double *buf; long have;             /* streaming: input window of Nin frames (float input widens exactly) */
     long long tin, tout;                /* total frames in / out */
     int profile, out64;                 /* LXSRC_PROFILE_*, 1 = 64-bit output allowed (profile "max 64 bit") */
+    int ch;                             /* 1 = mono, 2 = stereo */
 };
 
 enum { T_F32 = 0, T_F64 = 1 };          /* sample types of the internal entry points */
 #define TSIZE(t) ((t) == T_F64 ? sizeof(double) : sizeof(float))
+
+/* Lengths of the work buffers in reals. Stereo: one complex sequence of Nin / Nout values. Mono: the real block
+ * packed into Nin/2 (Nout/2) complex values; the scratch also holds the half spectrum Y[0 .. Nout/2]. */
+static long zi_len(const lxsrc *s) { return s->ch == 2 ? 2 * s->Nin : s->Nin; }
+static long zo_len(const lxsrc *s) { return s->ch == 2 ? 2 * s->Nout : s->Nout; }
+static long wk_len(const lxsrc *s)
+{
+    const long m = s->Nin > s->Nout ? s->Nin : s->Nout;
+    return s->ch == 2 ? 2 * m : m + 2;
+}
+
+/* e^{sign 2 pi i k / n} in double, rounded once to real (the same construction as the FFT twiddles) */
+static void unit_tw(long k, long n, int sign, real *out)
+{
+#ifdef LXSRC_LIBM_TABLES
+    const double a = sign * 2.0 * M_PI * (double)k / (double)n;
+    out[0] = (real)cos(a); out[1] = (real)sin(a);
+#else
+    double c, sn;
+    lx_sincos_frac((unsigned long long)k, (unsigned long long)n, &c, &sn);
+    out[0] = (real)c; out[1] = (real)(sign * sn);
+#endif
+}
 
 static long gcdl(long a, long b) { while (b) { long t = a % b; a = b; b = t; } return a; }
 
@@ -111,11 +138,12 @@ static int smooth5(long n)                /* n = 2^a 3^b 5^c with a >= 1 */
 /* edge_div: the Hann edge of the window covers guard / edge_div input frames at each end (2 = outer half).
  * smooth: block length n = the smallest even 2^a 3^b 5^c that fits, instead of the next power of two (less
  * latency and memory for long guards; the FFT has fast radix-3/5 stages). */
-static lxsrc *create_impl(long fi, long fo, const lxsrc_cfg *cfg, long edge_div, int smooth)
+static lxsrc *create_impl(long fi, long fo, const lxsrc_cfg *cfg, long edge_div, int smooth, int ch)
 {
-    if (fi <= 0 || fo <= 0) return NULL;
+    if (fi <= 0 || fo <= 0 || (ch != 1 && ch != 2)) return NULL;
     lxsrc *s = calloc(1, sizeof *s);
     if (!s) return NULL;
+    s->ch = ch;
     double fn = 0.5 * (double)(fi < fo ? fi : fo);
     double fp = cfg && cfg->passband_hz > 0 ? cfg->passband_hz : fn - LXSRC_DEFAULT_TRANSITION_HZ;
     if (!(fp > 0 && fp < fn)) { free(s); return NULL; }
@@ -133,37 +161,53 @@ static lxsrc *create_impl(long fi, long fo, const lxsrc_cfg *cfg, long edge_div,
     s->Li = s->q * (n - 2 * gu); s->Lo = s->p * (n - 2 * gu);
     s->K = (s->Nin < s->Nout ? s->Nin : s->Nout) / 2;
 
-    s->w2 = LX_ALLOC(sizeof(real) * 2 * s->Nin);
+    /* Nin and Nout are even (n is even in both block-length rules), so mono can pack them into Nin/2, Nout/2 */
+    const long P = s->Nout / 2;
+    s->w2 = LX_ALLOC(sizeof(real) * (size_t)ch * s->Nin);
     s->Hp2 = LX_ALLOC(sizeof(real) * 2 * s->K);
-    s->Hn2 = LX_ALLOC(sizeof(real) * 2 * (s->K > 1 ? s->K - 1 : 1));
-    s->zi = LX_ALLOC(sizeof(real) * 2 * s->Nin);
-    s->zo = LX_ALLOC(sizeof(real) * 2 * s->Nout);
-    s->wk = LX_ALLOC(sizeof(real) * 2 * (s->Nin > s->Nout ? s->Nin : s->Nout));
-    s->buf = calloc(2 * (size_t)s->Nin, sizeof(double));
+    s->Hn2 = LX_ALLOC(sizeof(real) * 2 * (ch == 2 && s->K > 1 ? s->K - 1 : 1));
+    s->zi = LX_ALLOC(sizeof(real) * (size_t)zi_len(s));
+    s->zo = LX_ALLOC(sizeof(real) * (size_t)zo_len(s));
+    s->wk = LX_ALLOC(sizeof(real) * (size_t)wk_len(s));
+    s->buf = calloc((size_t)ch * (size_t)s->Nin, sizeof(double));
+    if (ch == 1) { s->tf = LX_ALLOC(sizeof(real) * 2 * s->K); s->tb = LX_ALLOC(sizeof(real) * 2 * P); }
     s->profile = cfg ? LXSRC_PROFILE_CUSTOM : LXSRC_PROFILE_DEFAULT;
     s->kern = lx_kernels_for(LXSRC_CPU_AUTO);
-    if (!s->w2 || !s->Hp2 || !s->Hn2 || !s->zi || !s->zo || !s->wk || !s->buf) { lxsrc_destroy(s); return NULL; }
-    s->fw = FFT_MAKE(s->Nin, s->zi, -1, s->kern->id);
-    s->bw = FFT_MAKE(s->Nout, s->zo, +1, s->kern->id);
+    if (!s->w2 || !s->Hp2 || !s->Hn2 || !s->zi || !s->zo || !s->wk || !s->buf || (ch == 1 && (!s->tf || !s->tb))) {
+        lxsrc_destroy(s); return NULL;
+    }
+    s->fw = FFT_MAKE(s->Nin / (3 - ch), s->zi, -1, s->kern->id);
+    s->bw = FFT_MAKE(s->Nout / (3 - ch), s->zo, +1, s->kern->id);
     if (!s->fw || !s->bw) { lxsrc_destroy(s); return NULL; }
 
     const long Gt = s->Gi / edge_div > 0 ? s->Gi / edge_div : 1;
     for (long i = 0; i < s->Nin; i++) {
         long a = i < s->Nin - 1 - i ? i : s->Nin - 1 - i;                  /* distance to the edge */
         double w = hann_edge(a, Gt) / (double)s->Nin;
-        s->w2[2 * i] = s->w2[2 * i + 1] = (real)w;
+        if (ch == 2) s->w2[2 * i] = s->w2[2 * i + 1] = (real)w;
+        else s->w2[i] = (real)w;
     }
     for (long k = 0; k < s->K; k++) {
         double u = fmin(fmax(((double)k * fi / s->Nin - fp) / (fn - fp), 1e-12), 1.0 - 1e-12);
         real h = (real)planck(u);
         s->Hp2[2 * k] = s->Hp2[2 * k + 1] = h;
-        if (k > 0) { long j = s->K - 1 - k; s->Hn2[2 * j] = s->Hn2[2 * j + 1] = h; }   /* bins -K+1..-1 ascending */
+        if (k > 0 && ch == 2) { long j = s->K - 1 - k; s->Hn2[2 * j] = s->Hn2[2 * j + 1] = h; }   /* bins -K+1..-1 ascending */
+    }
+    if (ch == 1) {
+        for (long k = 0; k < s->K; k++) unit_tw(k, s->Nin, -1, s->tf + 2 * k);
+        for (long k = 0; k < P; k++) unit_tw(k, s->Nout, +1, s->tb + 2 * k);
     }
     s->have = s->Gi;                                                       /* lead-in: zero guard */
     return s;
 }
 
-lxsrc *lxsrc_create(long fi, long fo, const lxsrc_cfg *cfg) { return create_impl(fi, fo, cfg, 2, 0); }
+static int norm_ch(int ch) { return ch == 0 ? 2 : ch; }   /* 0 = stereo; anything but 1 or 2 is refused later */
+
+lxsrc *lxsrc_create(long fi, long fo, const lxsrc_cfg *cfg) { return create_impl(fi, fo, cfg, 2, 0, 2); }
+lxsrc *lxsrc_create_ch(long fi, long fo, const lxsrc_cfg *cfg, int channels)
+{
+    return create_impl(fi, fo, cfg, 2, 0, norm_ch(channels));
+}
 
 /* Profile "max 64 bit": passband up to min(fs)/2 - 100 Hz (99.5 % of Nyquist at 44.1 kHz), guard of 40 taper
  * cycles (400 ms) and a short Hann edge (1/8 of the guard instead of 1/2), so the kernel residue at the block
@@ -203,7 +247,9 @@ int lxsrc_profile_cfg(int profile, long fi, long fo, lxsrc_cfg *c)
     }
 }
 
-lxsrc *lxsrc_create_profile(long fi, long fo, int profile)
+lxsrc *lxsrc_create_profile(long fi, long fo, int profile) { return lxsrc_create_profile_ch(fi, fo, profile, 2); }
+
+lxsrc *lxsrc_create_profile_ch(long fi, long fo, int profile, int channels)
 {
     lxsrc_cfg c;
 #ifdef LXSRC_F32
@@ -211,7 +257,7 @@ lxsrc *lxsrc_create_profile(long fi, long fo, int profile)
 #endif
     if (lxsrc_profile_cfg(profile, fi, fo, &c) != 0) return NULL;
     const int m64 = profile == LXSRC_PROFILE_MAX64;
-    lxsrc *s = create_impl(fi, fo, &c, m64 ? LXSRC_MAX64_EDGE_DIV : 2, m64);
+    lxsrc *s = create_impl(fi, fo, &c, m64 ? LXSRC_MAX64_EDGE_DIV : 2, m64, norm_ch(channels));
     if (!s) return NULL;
     s->profile = profile;
     s->out64 = profile == LXSRC_PROFILE_MAX64;
@@ -219,6 +265,7 @@ lxsrc *lxsrc_create_profile(long fi, long fo, int profile)
 }
 
 int lxsrc_profile_of(const lxsrc *s) { return s->profile; }
+int lxsrc_channels(const lxsrc *s) { return s->ch; }
 
 void lxsrc_destroy(lxsrc *s)
 {
@@ -230,6 +277,8 @@ void lxsrc_destroy(lxsrc *s)
     if (s->zi) LX_FREE(s->zi);
     if (s->zo) LX_FREE(s->zo);
     if (s->wk) LX_FREE(s->wk);
+    if (s->tf) LX_FREE(s->tf);
+    if (s->tb) LX_FREE(s->tb);
     free(s->buf); free(s);
 }
 
@@ -260,20 +309,74 @@ static void block(const lxsrc *s, const void *LX_RESTRICT xs, int xt, real *LX_R
     else K->to_float((float *)y, zo + 2 * s->Go, 2 * s->Lo);
 }
 
+/* Mono block: the real block x (Nin values) is packed as c[m] = x[2m] + i x[2m+1] and transformed with one
+ * complex FFT of length M = Nin/2. Its spectrum is X[k] = (A + W^k (-i B)) / 2 with A = C[k] + conj(C[M-k]),
+ * B = C[k] - conj(C[M-k]), W = e^{-2 pi i/Nin}. Y[k] = H[k] X[k] for k < K, 0 up to P = Nout/2 (the negative
+ * bins are conj(Y[k]) implicitly). The real inverse of length Nout is one complex IFFT of length P of
+ * D[k] = E[k] + i O[k], E = Y[k] + conj(Y[P-k]), O = (Y[k] - conj(Y[P-k])) V^k, V = e^{+2 pi i/Nout}; its
+ * re/im parts are the even/odd output samples. The same map as the stereo block on one channel, at half the
+ * transform work; the rounding differs, so mono is not bit-identical to the left channel of a stereo run
+ * (that one depends on the bits of the right channel too). The split loops are plain C here, compiled once for
+ * every CPU path, so all paths still give the same bits. */
+#define RCMUL_RE(ar, ai, br, bi) ((ar) * (br) - (ai) * (bi))
+#define RCMUL_IM(ar, ai, br, bi) ((ar) * (bi) + (ai) * (br))
+static void block_mono(const lxsrc *s, const void *LX_RESTRICT xs, int xt, real *LX_RESTRICT zi, real *LX_RESTRICT zo,
+                       real *LX_RESTRICT wk, void *LX_RESTRICT y, int yt)
+{
+    const lx_kernels *K = s->kern;
+    const long M = s->Nin / 2, P = s->Nout / 2, Kb = s->K;
+    if (xt == T_F64) K->window_d(zi, s->w2, (const double *)xs, s->Nin);
+    else K->window(zi, s->w2, (const float *)xs, s->Nin);
+    FFT_EXEC(s->fw, zi, wk);
+    real *LX_RESTRICT Y = wk;                                               /* Y[0 .. P] */
+    {                                                                       /* k = 0: C[M] = C[0] */
+        const real cr = zi[0], ci = zi[1], br = cr - cr, nbr = -br, bi = ci + ci;
+        const real tr = RCMUL_RE(s->tf[0], s->tf[1], bi, nbr), ti = RCMUL_IM(s->tf[0], s->tf[1], bi, nbr);
+        Y[0] = s->Hp2[0] * ((real)0.5 * ((cr + cr) + tr));
+        Y[1] = s->Hp2[1] * ((real)0.5 * ((ci - ci) + ti));
+    }
+    K->rsplit_f(Y, zi, s->tf, s->Hp2, M, 1, Kb);
+    memset(Y + 2 * Kb, 0, sizeof(real) * (size_t)(2 * (P + 1 - Kb)));
+    /* D[k] is zero where Y[k] and Y[P-k] both are: Kb <= k <= P - Kb */
+    {
+        const real yr = Y[0], yi = Y[1], vr = Y[2 * P], vi = Y[2 * P + 1];   /* k = 0 */
+        const real er = yr + vr, ei = yi - vi, fr = yr - vr, fi = yi + vi;
+        zo[0] = er - RCMUL_IM(fr, fi, s->tb[0], s->tb[1]);
+        zo[1] = ei + RCMUL_RE(fr, fi, s->tb[0], s->tb[1]);
+    }
+    if (P - Kb >= Kb) {
+        K->rsplit_b(zo, Y, s->tb, P, 1, Kb);
+        memset(zo + 2 * Kb, 0, sizeof(real) * (size_t)(2 * (P - 2 * Kb + 1)));
+        K->rsplit_b(zo, Y, s->tb, P, P - Kb + 1, P);
+    } else {
+        K->rsplit_b(zo, Y, s->tb, P, 1, P);
+    }
+    FFT_EXEC(s->bw, zo, wk);
+    if (yt == T_F64) K->to_double((double *)y, zo + s->Go, s->Lo);
+    else K->to_float((float *)y, zo + s->Go, s->Lo);
+}
+
+static void run_block(const lxsrc *s, const void *xs, int xt, real *zi, real *zo, real *wk, void *y, int yt)
+{
+    if (s->ch == 2) block(s, xs, xt, zi, zo, wk, y, yt);
+    else block_mono(s, xs, xt, zi, zo, wk, y, yt);
+}
+
 static long push_any(lxsrc *s, const void *x, int xt, long nin, void *y, int yt)
 {
     long made = 0, off = 0;
+    const long ch = s->ch;
     s->tin += nin;
     while (nin > 0) {
         long take = s->Nin - s->have < nin ? s->Nin - s->have : nin;
-        double *d = s->buf + 2 * s->have;
-        if (xt == T_F64) memcpy(d, (const double *)x + 2 * off, sizeof(double) * 2 * (size_t)take);
-        else { const float *f = (const float *)x + 2 * off; for (long i = 0; i < 2 * take; i++) d[i] = f[i]; }
+        double *d = s->buf + ch * s->have;
+        if (xt == T_F64) memcpy(d, (const double *)x + ch * off, sizeof(double) * (size_t)(ch * take));
+        else { const float *f = (const float *)x + ch * off; for (long i = 0; i < ch * take; i++) d[i] = f[i]; }
         s->have += take; off += take; nin -= take;
         if (s->have == s->Nin) {                                          /* block boundary, not a signal value */
-            block(s, s->buf, T_F64, s->zi, s->zo, s->wk, (char *)y + TSIZE(yt) * 2 * (size_t)made, yt);
+            run_block(s, s->buf, T_F64, s->zi, s->zo, s->wk, (char *)y + TSIZE(yt) * (size_t)(ch * made), yt);
             made += s->Lo;
-            memmove(s->buf, s->buf + 2 * s->Li, sizeof(double) * 2 * (size_t)(s->Nin - s->Li));
+            memmove(s->buf, s->buf + ch * s->Li, sizeof(double) * (size_t)(ch * (s->Nin - s->Li)));
             s->have = s->Nin - s->Li;
         }
     }
@@ -285,12 +388,13 @@ static long flush_any(lxsrc *s, void *y, int yt)
 {
     /* 64-bit: tin * p overflows a 32-bit long after a few minutes at 44.1 -> 48 kHz (Windows has 32-bit long) */
     const long long target = s->tin * s->p / s->q;
+    const long ch = s->ch;
     long made = 0;
     while (s->tout + made < target) {
-        memset(s->buf + 2 * s->have, 0, sizeof(double) * 2 * (size_t)(s->Nin - s->have));
-        block(s, s->buf, T_F64, s->zi, s->zo, s->wk, (char *)y + TSIZE(yt) * 2 * (size_t)made, yt);
+        memset(s->buf + ch * s->have, 0, sizeof(double) * (size_t)(ch * (s->Nin - s->have)));
+        run_block(s, s->buf, T_F64, s->zi, s->zo, s->wk, (char *)y + TSIZE(yt) * (size_t)(ch * made), yt);
         made += s->Lo;
-        memmove(s->buf, s->buf + 2 * s->Li, sizeof(double) * 2 * (size_t)(s->Nin - s->Li));
+        memmove(s->buf, s->buf + ch * s->Li, sizeof(double) * (size_t)(ch * (s->Nin - s->Li)));
         s->have = s->Nin - s->Li;
     }
     made = (long)(target - s->tout);
@@ -314,25 +418,25 @@ static void range_any(const lxsrc *s, const void *x, int xt, long nin, void *y, 
 {
     if (b1 <= b0) return;
     const long nout = lxsrc_offline_frames(s, nin);
-    const size_t xs_ = TSIZE(xt), ys_ = TSIZE(yt);
+    const size_t xs_ = TSIZE(xt) * (size_t)s->ch, ys_ = TSIZE(yt) * (size_t)s->ch;   /* bytes per frame */
     /* scratch once per call; blocks at the edges read beyond the input -> zero-padded copy only there */
-    real *zi = LX_ALLOC(sizeof(real) * 2 * s->Nin), *zo = LX_ALLOC(sizeof(real) * 2 * s->Nout);
-    real *wk = LX_ALLOC(sizeof(real) * 2 * (s->Nin > s->Nout ? s->Nin : s->Nout));
-    char *stage = malloc(xs_ * 2 * (size_t)s->Nin), *yb = malloc(ys_ * 2 * (size_t)s->Lo);
+    real *zi = LX_ALLOC(sizeof(real) * (size_t)zi_len(s)), *zo = LX_ALLOC(sizeof(real) * (size_t)zo_len(s));
+    real *wk = LX_ALLOC(sizeof(real) * (size_t)wk_len(s));
+    char *stage = malloc(xs_ * (size_t)s->Nin), *yb = malloc(ys_ * (size_t)s->Lo);
     if (zi && zo && wk && stage && yb) {
         for (long b = b0; b < b1; b++) {
             long s0 = b * s->Li - s->Gi;                                  /* first input frame of the block */
-            const char *xs = (const char *)x + xs_ * 2 * s0;
+            const char *xs = (const char *)x + (ptrdiff_t)xs_ * s0;
             if (!(s0 >= 0 && s0 + s->Nin <= nin)) {
                 long a = s0 < 0 ? -s0 : 0, e = s0 + s->Nin > nin ? nin - s0 : s->Nin;
-                memset(stage, 0, xs_ * 2 * (size_t)s->Nin);
-                if (e > a) memcpy(stage + xs_ * 2 * a, (const char *)x + xs_ * 2 * (s0 + a), xs_ * 2 * (size_t)(e - a));
+                memset(stage, 0, xs_ * (size_t)s->Nin);
+                if (e > a) memcpy(stage + xs_ * a, (const char *)x + xs_ * (s0 + a), xs_ * (size_t)(e - a));
                 xs = stage;
             }
             long L = nout - b * s->Lo < s->Lo ? nout - b * s->Lo : s->Lo;
-            char *dst = L == s->Lo ? (char *)y + ys_ * 2 * (size_t)b * s->Lo : yb;
-            block(s, xs, xt, zi, zo, wk, dst, yt);
-            if (dst == yb) memcpy((char *)y + ys_ * 2 * (size_t)b * s->Lo, yb, ys_ * 2 * (size_t)L);
+            char *dst = L == s->Lo ? (char *)y + ys_ * (size_t)b * s->Lo : yb;
+            run_block(s, xs, xt, zi, zo, wk, dst, yt);
+            if (dst == yb) memcpy((char *)y + ys_ * (size_t)b * s->Lo, yb, ys_ * (size_t)L);
         }
     }
     if (zi) LX_FREE(zi);
@@ -413,30 +517,48 @@ static long offline_any(const lxsrc *s, const void *x, int xt, long nin, void *y
     return nout;
 }
 
-long lxsrc_offline(long fi, long fo, const lxsrc_cfg *cfg, const float *x, long nin, float *y, int threads)
+long lxsrc_offline_ch(long fi, long fo, const lxsrc_cfg *cfg, int channels, const float *x, long nin, float *y,
+                      int threads)
 {
-    lxsrc *s = lxsrc_create(fi, fo, cfg);
+    lxsrc *s = lxsrc_create_ch(fi, fo, cfg, channels);
     if (!s) return -1;
     const long n = offline_any(s, x, T_F32, nin, y, T_F32, threads);
     lxsrc_destroy(s);
     return n;
 }
 
-long lxsrc_offline_f64(long fi, long fo, const lxsrc_cfg *cfg, const double *x, long nin, float *y, int threads)
+long lxsrc_offline_f64_ch(long fi, long fo, const lxsrc_cfg *cfg, int channels, const double *x, long nin, float *y,
+                          int threads)
 {
-    lxsrc *s = lxsrc_create(fi, fo, cfg);
+    lxsrc *s = lxsrc_create_ch(fi, fo, cfg, channels);
     if (!s) return -1;
     const long n = offline_any(s, x, T_F64, nin, y, T_F32, threads);
     lxsrc_destroy(s);
     return n;
 }
 
-long lxsrc_offline_f64_f64(long fi, long fo, int profile, const double *x, long nin, double *y, int threads)
+long lxsrc_offline_f64_f64_ch(long fi, long fo, int profile, int channels, const double *x, long nin, double *y,
+                              int threads)
 {
     if (profile != LXSRC_PROFILE_MAX64) return -1;
-    lxsrc *s = lxsrc_create_profile(fi, fo, profile);
+    lxsrc *s = lxsrc_create_profile_ch(fi, fo, profile, channels);
     if (!s) return -1;
     const long n = offline_any(s, x, T_F64, nin, y, T_F64, threads);
     lxsrc_destroy(s);
     return n;
+}
+
+long lxsrc_offline(long fi, long fo, const lxsrc_cfg *cfg, const float *x, long nin, float *y, int threads)
+{
+    return lxsrc_offline_ch(fi, fo, cfg, 2, x, nin, y, threads);
+}
+
+long lxsrc_offline_f64(long fi, long fo, const lxsrc_cfg *cfg, const double *x, long nin, float *y, int threads)
+{
+    return lxsrc_offline_f64_ch(fi, fo, cfg, 2, x, nin, y, threads);
+}
+
+long lxsrc_offline_f64_f64(long fi, long fo, int profile, const double *x, long nin, double *y, int threads)
+{
+    return lxsrc_offline_f64_f64_ch(fi, fo, profile, 2, x, nin, y, threads);
 }

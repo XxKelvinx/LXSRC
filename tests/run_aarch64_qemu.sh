@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
 # Cross-build the self test for AArch64 and run it under qemu-user (correctness and bit-identity only; emulated
-# timings mean nothing). Needs aarch64-linux-gnu-gcc and qemu-aarch64. Run from the repository root:
+# timings mean nothing), plus the lxsrc tool. Needs aarch64-linux-gnu-gcc and qemu-aarch64. Run from the repository root:
 #   sh tests/run_aarch64_qemu.sh [output-dir]
 set -e
 OUT=${1:-build/aarch64}
@@ -16,3 +16,7 @@ for prec in f64 f32; do
   echo "== AArch64 $prec"; qemu-aarch64 "$OUT/lxsrc_selftest_$prec" "$2"
   echo "== AArch64 $prec, generic only"; qemu-aarch64 "$OUT/lxsrc_selftest_${prec}_generic_only" -q
 done
+# the command-line tool and the reader fuzz harness (tests/check_readers.py --runner "qemu-aarch64" checks them)
+$CC $FLAGS -Itools tools/lxsrc_tool.c tools/lxio_flac.c tools/lxio_pcm.c $SRC -o "$OUT/lxsrc" -lm
+$CC $FLAGS -Itools tests/lxio_fuzz.c tools/lxio_flac.c tools/lxio_pcm.c -o "$OUT/lxio_fuzz" -lm
+echo "== AArch64 tool"; qemu-aarch64 "$OUT/lxsrc" --version

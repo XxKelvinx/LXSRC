@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /* LXSRC - spectral audio resampler (block-wise trigonometric reconstruction with a Planck taper).
  *
- * Stereo interleaved. Input float32 or float64 (every profile), output float32 (every profile) or float64 (only
+ * Mono or stereo (interleaved L R L R ...), chosen when an instance is created; the functions without a channel
+ * argument are stereo, as before 1.3. A frame is one sample (mono) or two (stereo). Input float32 or float64 (every profile), output float32 (every profile) or float64 (only
  * the profile LXSRC_PROFILE_MAX64, "max 64 bit"). Streaming with any chunk size gives the same bits as the offline
  * functions, with any number of threads. The default build also gives the same bits on every CPU path
  * (generic C, SSE2, AVX2, NEON) and with every compiler that keeps IEEE semantics (no -ffast-math, no FMA
@@ -18,10 +19,11 @@ extern "C" {
 #endif
 
 #define LXSRC_VERSION_MAJOR 1
-#define LXSRC_VERSION_MINOR 2
+#define LXSRC_VERSION_MINOR 3
 #define LXSRC_VERSION_PATCH 0
 #define LXSRC_HAVE_CPU_API 1
 #define LXSRC_HAVE_F64_API 1
+#define LXSRC_HAVE_MONO_API 1
 
 typedef struct lxsrc lxsrc;
 
@@ -77,6 +79,22 @@ void   lxsrc_offline_range_f64(const lxsrc *s, const double *x, long nin, float 
  * lxsrc_create_profile(..., LXSRC_PROFILE_MAX64) (else -1, nothing written). */
 long   lxsrc_offline_f64_f64(long fs_in, long fs_out, int profile, const double *x, long nin, double *y, int threads);
 int    lxsrc_offline_range_f64_f64(const lxsrc *s, const double *x, long nin, double *y, long b0, long b1);
+
+/* Channels (1.3): 1 = mono, 2 = stereo, 0 = stereo. Anything else gives NULL / -1. The instance keeps its channel
+ * count; lxsrc_push*(), lxsrc_flush*(), lxsrc_max_out() and lxsrc_offline_range*() then count frames of that many
+ * samples. Mono runs one real channel through half-length transforms: about half the work and memory of stereo.
+ * It is the same filter, but its bits differ from the left channel of a stereo run in the last place now and
+ * then (the stereo result depends on the bits of both channels); see README. Mono is bit-identical across
+ * streaming, offline, threads and CPU paths like stereo. */
+lxsrc *lxsrc_create_ch(long fs_in, long fs_out, const lxsrc_cfg *cfg, int channels);
+lxsrc *lxsrc_create_profile_ch(long fs_in, long fs_out, int profile, int channels);
+int    lxsrc_channels(const lxsrc *s);
+long   lxsrc_offline_ch(long fs_in, long fs_out, const lxsrc_cfg *cfg, int channels, const float *x, long nin,
+                        float *y, int threads);
+long   lxsrc_offline_f64_ch(long fs_in, long fs_out, const lxsrc_cfg *cfg, int channels, const double *x, long nin,
+                            float *y, int threads);
+long   lxsrc_offline_f64_f64_ch(long fs_in, long fs_out, int profile, int channels, const double *x, long nin,
+                                double *y, int threads);
 
 /* CPU paths. One build carries every path its architecture can use and picks the best one at run time.
  * All paths give the same output bits. The environment variable LXSRC_CPU (generic, sse2, avx2, neon) or

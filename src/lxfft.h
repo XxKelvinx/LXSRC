@@ -61,6 +61,12 @@ typedef struct lx_kernels {
     /* 1.2: 64-bit input and output (element-wise, the same operations on every path) */
     void (*window_d)(lxfft_real *LX_RESTRICT z, const lxfft_real *LX_RESTRICT w, const double *LX_RESTRICT x, long n);
     void (*to_double)(double *LX_RESTRICT y, const lxfft_real *LX_RESTRICT x, long n);
+    /* 1.3: mono. Spectrum of a real block from its half-length FFT C (M values): Y[k] = H[k] X[k] for k0 <= k < k1
+     * (k0 >= 1), and the packed half-length inverse input D[k] for k0 <= k < k1 (k0 >= 1) from Y[0 .. P]. */
+    void (*rsplit_f)(lxfft_real *LX_RESTRICT Y, const lxfft_real *LX_RESTRICT C, const lxfft_real *LX_RESTRICT tw,
+                     const lxfft_real *LX_RESTRICT h, long M, long k0, long k1);
+    void (*rsplit_b)(lxfft_real *LX_RESTRICT D, const lxfft_real *LX_RESTRICT Y, const lxfft_real *LX_RESTRICT tw,
+                     long P, long k0, long k1);
 } lx_kernels;
 
 /* CPU dispatch (lx_cpu.c) */

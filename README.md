@@ -1,8 +1,9 @@
 # LXSRC
 
 LXSRC is my spectral audio sample rate converter. It is plain C with its own FFT, no dependencies, and it does
-one thing: stereo audio from one fixed rate to another, as exactly as the output format allows, and fast. Input
-float32 or float64; output float32, or float64 in the profile "max 64 bit".
+one thing: mono or stereo audio from one fixed rate to another, as exactly as the output format allows, and fast.
+Input float32 or float64; output float32, or float64 in the profile "max 64 bit". Since 1.3 there is also a
+command-line tool, `lxsrc`, that reads FLAC, WAV and AIFF with its own readers and writes WAV.
 I wrote it for my audio codec LX-VOXEL, where every input file that is not at 48 kHz goes through it.
 
 The short version:
@@ -24,6 +25,11 @@ The short version:
   precision in double; only its ringing after a sweep crosses Nyquist is longer than libsoxr's. It costs 1.2 s
   latency and runs at about half the speed of the default profile (1,100x realtime at 44.1 <-> 48 kHz on one
   core). See [Profile "max 64 bit"](#profile-max-64-bit).
+- **Mono (1.3):** one channel in, one channel out, in every profile. Mono computes only that channel and runs at
+  1.85 to 2.2 times the speed of stereo (one thread, default profile; 2.0 and 2.6 times in "max 64 bit"). See [Mono](#mono).
+- **Tool (1.3):** `lxsrc in.flac -r 48000 -o out.wav`. FLAC, WAV (RF64/BW64, float, EXTENSIBLE) and AIFF/AIFF-C
+  in, WAV out (float32, float64, or 16/24/32-bit integer), no library. The readers decode 179 generated test
+  files bit for bit like ffmpeg. See [Command-line tool](#command-line-tool).
 
 ## Results
 
@@ -58,6 +64,51 @@ gets out of AVX2.
 - The fast-math build is not faster. Keeping the output bit-identical costs nothing measurable here.
 - With 7 threads on the performance cores (`lxsrc_offline(..., 7)`, 120 s signal): double 12,260x at
   44.1 -> 48 and 7,150x at 96 -> 48 (5.7x and 5.8x the single-thread speed), float 22,400x and 14,150x.
+
+### Mono
+
+Mono (1.3) does not copy the channel into a stereo pair. The block of one real channel is packed into a complex
+sequence of half the length (even samples real, odd samples imaginary), transformed with one FFT of length
+Nin/2, split into the spectrum of the real block, filtered with the same taper, and brought back with one inverse
+FFT of length Nout/2. That is half the transform work of stereo. The split steps are small element-wise kernels
+per CPU path like the others, so mono is bit-identical across streaming, offline, threads and paths, with its own
+golden hashes in the self test.
+
+Times realtime, offline, one thread pinned to one performance core, AVX2 path, 60 s synthetic signal (mono: its
+left channel), best of 5 runs, `lxsrc_bench -n 1` against `-n 2`:
+
+| Build, profile | Channels | 44.1 -> 48 | 48 -> 44.1 | 96 -> 44.1 | 44.1 -> 96 |
+|---|---|---:|---:|---:|---:|
+| double, default | stereo | 2178 | 2171 | 1270 | 1063 |
+| | **mono** | **4211** | **4240** | **2800** | **1962** |
+| | mono / stereo | 1.93 | 1.95 | 2.20 | 1.85 |
+| float, default | stereo | 4301 | 4312 | 2752 | 2285 |
+| | **mono** | **8828** | **8764** | **5754** | **4254** |
+| | mono / stereo | 2.05 | 2.03 | 2.09 | 1.86 |
+| double, "max 64 bit" | stereo | 1122 | | 546 | |
+| | **mono** | **2240** | | **1401** | |
+| | mono / stereo | 2.00 | | 2.57 | |
+
+Memory per instance (private bytes of 20 instances, divided by 20): default profile, double, 1.87 MB mono against
+3.20 MB stereo at 44.1 -> 48 and 2.92 against 5.25 MB at 96 -> 44.1; float build 0.99 against 1.77 MB and 1.62
+against 2.96 MB; "max 64 bit" 7.18 against 11.95 MB and 10.96 against 19.61 MB. Mono needs 55-59 % of stereo.
+
+Mono against the left channel of a stereo run with the same signal in both channels (self test, 10 rate pairs
+and profiles, 3 s of noise each):
+
+| Build / output | Samples that differ | Largest difference | Error re signal | For comparison: L vs. R of the stereo run |
+|---|---:|---:|---:|---:|
+| double, float32 out | 0 of 1,371,006 | 0 | - | 0 differ |
+| double, "max 64 bit", float64 out (3 pairs) | 399,037 of 452,913 | 2.8e-16 | -305.3 dB | 398,104 differ |
+| float build, float32 out | 1,186,588 of 1,371,006 (86.5 %) | 1.5e-7 | -131.7 dB | 1,173,622 differ |
+
+So mono is the same filter, and its rounding differs from stereo's by about as much as the left and right channel
+of one stereo run differ from each other when they carry the same signal (the stereo FFT mixes both channels in
+every complex product). In the double build the difference stays around 1e-16 and disappears in the rounding to
+float32 output: for these signals the float32 output of mono is bit for bit the left channel of stereo, and the
+self test requires that. It is not a guarantee for every signal; a difference that happens to straddle a float32
+rounding boundary changes the last bit of that sample. Accuracy is the same as stereo: passband SNR 146.3-151.6 dB,
+alias residue -151.6 to -157.9 dB (double build, the tone test of the self test).
 
 ### Comparison with other resamplers
 
@@ -414,6 +465,12 @@ double *td = malloc(sizeof(double) * 2 * lxsrc_max_out(m, 0));
 k = lxsrc_flush_f64(m, td);
 lxsrc_destroy(m);
 long n4 = lxsrc_offline_f64_f64(96000, 44100, LXSRC_PROFILE_MAX64, xd, nin, yd2, 4);
+
+/* mono (1.3): one sample per frame; push, flush, max_out and the range functions then count mono frames */
+lxsrc *mo = lxsrc_create_ch(44100, 48000, NULL, 1);      /* or lxsrc_create_profile_ch(fs_in, fs_out, profile, 1) */
+long nm = lxsrc_push(mo, xm, chunk, ym);                 /* xm, ym: mono float */
+long nm2 = lxsrc_offline_ch(44100, 48000, NULL, 1, xm, nin, ym, 4);
+long nm3 = lxsrc_offline_f64_f64_ch(96000, 44100, LXSRC_PROFILE_MAX64, 1, xdm, nin, ydm, 4);
 ```
 
 - `lxsrc_create()` returns NULL for invalid rates, a passband outside (0, Nyquist) or when memory runs out.
@@ -424,6 +481,11 @@ long n4 = lxsrc_offline_f64_f64(96000, 44100, LXSRC_PROFILE_MAX64, xd, nin, yd2,
 - 64-bit output (`lxsrc_push_f64_f64()`, `lxsrc_flush_f64()`, `lxsrc_offline_f64_f64()`,
   `lxsrc_offline_range_f64_f64()`) exists only in the profile "max 64 bit". Any other instance returns -1 and
   writes nothing; nothing is converted silently. float32 and float64 pushes may be mixed on one stream.
+- Channels (1.3): `lxsrc_create_ch()` and `lxsrc_create_profile_ch()` take a channel count, 1 = mono, 2 or 0 =
+  stereo; anything else gives NULL. The offline functions have `_ch` variants (`lxsrc_offline_ch()`,
+  `lxsrc_offline_f64_ch()`, `lxsrc_offline_f64_f64_ch()`, -1 for a bad count). Everything else works on the
+  instance and follows its channel count; `lxsrc_channels()` returns it. The functions without a channel argument
+  are stereo, unchanged in behaviour and ABI.
 - Profiles: `lxsrc_create_profile(fs_in, fs_out, LXSRC_PROFILE_DEFAULT | _SHORT | _MAX | _MAX64)`;
   `lxsrc_profile_cfg()` gives the settings of a profile, `lxsrc_profile_of()` the profile of an instance.
   `lxsrc_create()` with a `lxsrc_cfg` stays as it was (profile `LXSRC_PROFILE_CUSTOM`, float32 output).
@@ -448,6 +510,66 @@ profile). The short mode costs speed: see the table above. "max 64 bit" is only 
 `lxsrc_create_profile()`, because its window edge and block length are not `lxsrc_cfg` settings; it does not
 exist in the `-DLXSRC_F32` build.
 
+## Command-line tool
+
+```
+lxsrc IN -o OUT.wav -r RATE [-p default|short|max|max64] [-b f32|f64|16|24|32] [--no-dither] [-t N] [-q]
+lxsrc in.flac -r 48000 -o out.wav                 # float32 WAV, default profile
+lxsrc in.wav -r 44100 -b 16 -o out.wav            # 16 bit with TPDF dither
+lxsrc in.aif -r 96000 -p max64 -o out.wav         # "max 64 bit": float64 WAV
+ffmpeg -i in.mp3 -f wav - | lxsrc - -r 48000 -o - | ...   # stdin and stdout
+```
+
+- **Input:** FLAC, WAV (RIFF, RF64, BW64; 8 to 32-bit integer, 32/64-bit float, WAVE_FORMAT_EXTENSIBLE, also
+  with the open length fields of a WAV written to a pipe) and AIFF/AIFF-C (NONE/twos, sowt, raw, fl32, fl64).
+  The format is recognised from the first bytes, not from the name; FLAC may have an ID3v2 tag in front. `-`
+  reads stdin. Mono stays mono and stereo stays stereo; files with more channels are refused with a message.
+- **Output:** WAV, float32 by default; float64 only with `-p max64` (and its default there); 16, 24 or 32-bit
+  integer with rounding and clipping (the number of clipped samples is reported), 16 bit with triangular dither
+  of one step (`--no-dither` to switch it off). RF64 above 4 GiB. `-` writes to stdout.
+- **Rate:** any positive integer rate in and out. If the output rate equals the input rate the samples are copied
+  unchanged (only the sample format changes).
+- **Threads:** the number of logical CPUs minus one by default (`-t`), through `lxsrc_offline_f64_ch()`; the
+  result does not depend on the thread count.
+- Every decoded sample goes into the library as double (`lxsrc_offline_f64_ch()`, or
+  `lxsrc_offline_f64_f64_ch()` for max64), which holds every sample of these formats exactly.
+
+The file readers (`tools/lxio_flac.c`, `tools/lxio_pcm.c`) are the ones of my codec LX-VOXEL, ported from C++
+to C: no library, no operating-system decoder, the same on every platform. The FLAC decoder handles every subframe
+type, all stereo modes, wasted bits, both Rice codings with escape partitions, 4 to 32 bits and variable block
+sizes, and checks the CRC-8 of every frame header and the CRC-16 of every frame, so a damaged file is refused
+instead of converted. They belong to the tool, not to the library: liblxsrc still has no dependencies and reads
+no files.
+
+How I checked them (`tests/check_readers.py`, everything generated by ffmpeg 8.1 into memory and passed through
+pipes, nothing on disk):
+
+- **Bit for bit against ffmpeg:** 179 files (82 FLAC, 68 WAV, 29 AIFF), 27,096,220 sample frames, decoded by
+  the tool to float64 (`lxsrc - --decode -o -`) and by ffmpeg to `f64le`: all 179 identical, and rate and channel
+  count agree with ffprobe. FLAC: 12 rates from 8 to 384 kHz, mono and stereo, 16, 24 and 32 bit, all four
+  stereo modes, block sizes 16 to 65535, compression levels 0 to 12, every LPC type, prediction order 32 with
+  exact Rice parameters, wasted bits, silence, full-scale noise, known and unknown total length, ID3v2 in
+  front, ID3v1 behind. WAV: u8, s16, s24, s32, f32 and f64 at 11.025, 48 and 192 kHz, written to a pipe (open
+  lengths) and with exact lengths, as WAVE_FORMAT_EXTENSIBLE, with odd-sized extra chunks (with pad byte)
+  between `fmt ` and `data`, as RF64 and BW64. AIFF and AIFF-C: s8, s16, s24, s32 (big endian), sowt, fl32 and fl64, written to a
+  pipe and with exact lengths.
+- Three references are not ffmpeg's reading of the same bytes, because ffmpeg 8.1 gets them wrong: AIFF written
+  to a pipe (ffmpeg reads none of its own such files; reference: the same file with the lengths filled in),
+  BW64 (reference: the RF64 twin) and WAVE_FORMAT_EXTENSIBLE with fewer valid bits than the container (ffmpeg
+  takes the valid bits as the sample size; reference: the same file with valid bits = container size). The RF64
+  files are built by the script from ffmpeg's WAV, because ffmpeg's RF64 written to a pipe is not readable.
+- **Refused inputs:** 3, 4 and 6 channels, Ogg, random bytes and an empty input end with exit code 1, a message
+  and no output.
+- **Conversion:** 15 checks of the output (lengths, channels, 16/24/32-bit integer, float32 and float64 WAV read
+  back by ffmpeg). Mono against the left channel of stereo through the tool, 44.1 -> 48 kHz, 144,000 frames:
+  0 samples differ in each of the four profiles.
+- **Damaged files:** 505,675 copies of the 179 files, cut off at every length up to 1024 bytes and at spread
+  points beyond, or with 1 to 8 bytes overwritten, each placed directly in front of an unreadable memory page
+  (`tests/lxio_fuzz.c`): 323,399 decoded, 182,276 refused, no crash, no read past the end.
+- **Above 4 GiB:** a 4,300,800,094-byte output written to a pipe is RF64 with the right `ds64` sample count.
+- **AArch64:** the tool built for AArch64 and run under qemu decodes the 119 files of the quick set
+  (8,510,482 frames) bit for bit like ffmpeg on x86-64.
+
 ## Building
 
 CMake:
@@ -458,12 +580,15 @@ cmake --build build/cmake
 ctest --test-dir build/cmake
 ```
 
+CMake builds the `lxsrc` tool as well (target `lxsrc_tool`, file name `lxsrc`); `-DLXSRC_BUILD_TOOL=OFF` leaves it out.
+
 Plain make (GCC or Clang; on Windows with MinGW use `mingw32-make`):
 
 ```
-make            # library, self test, benchmark (double)  -> build/f64/
-make PREC=f32   # single-precision transforms              -> build/f32/
+make            # library, self test, benchmark, lxsrc tool (double) -> build/f64/
+make PREC=f32   # single-precision transforms                        -> build/f32/
 make test       # builds and runs the self test for both
+make test-readers   # the tool's readers against ffmpeg (needs ffmpeg and Python 3)
 make shared     # lxsrc.dll / liblxsrc.so
 make fast       # opt-in: -march=native -ffast-math, not bit-identical
 ```
@@ -504,11 +629,13 @@ What "bit-identical" means here, and how it is checked:
 - The self test checks streaming (random chunk sizes, including single frames) = offline = 3 threads = blocks
   processed out of order, every available path = generic C, and compares 64-bit hashes of the output of 14
   rate pairs and modes with recorded reference values (since 1.2 also 3 cases with float64 input and 6 rate
-  pairs of the profile "max 64 bit" with float64 output). Those reference values match on:
+  pairs of the profile "max 64 bit" with float64 output; since 1.3 also 10 mono cases with float32 output and 3
+  mono cases of "max 64 bit"). Those reference values match on:
   x86-64 with GCC 16.1 (MinGW-w64), Clang 19.1 (MinGW and MSVC targets) and MSVC 19.44 (`cl`), each
   with every path; GCC at `-O0` and with vectorisation switched off; AArch64 with GCC 14.2 and glibc (NEON
   and generic-only builds), run under qemu-user. Both the double and the float build. The 14 hashes of the
-  float32 API are the same in 1.1.0 and 1.2.0.
+  float32 API are the same in 1.1.0, 1.2.0 and 1.3.0, and so are all hashes of 1.2.0 in 1.3.0. The mono hashes
+  were checked on x86-64 with GCC 16.1 (generic, SSE2, AVX2) and on AArch64 under qemu (NEON and generic-only).
 - Without `-ffp-contract=off`, the float32 build gives different bits (I checked: 0 of 14 hashes match with
   FMA contraction on AVX2). The double build happened to stay identical in that test because its 1-ulp
   differences in double rarely survive the rounding to float32 output, but that is luck, not a guarantee.
@@ -517,9 +644,10 @@ What "bit-identical" means here, and how it is checked:
 
 ## Limits
 
-- **Stereo interleaved only**, float32 or float64 (64-bit output only in the profile "max 64 bit"). Mono: copy
-  to both channels (it costs nothing extra, the FFT is complex anyway), or feed a mono signal as left with silent
-  right. More than two channels: one instance per pair.
+- **Mono or stereo**, float32 or float64 (64-bit output only in the profile "max 64 bit"). More than two
+  channels: one instance per channel or per pair; the tool refuses such files.
+- **Mono is not always bit-identical to the left channel of stereo.** It runs the same filter through
+  half-length real transforms, so its rounding differs; see [Mono](#mono) for how much.
 - **Fixed rational rates only.** The block length is a multiple of `q = fs_in / gcd(fs_in, fs_out)` and the
   output block a multiple of `p`. For the usual rates that is fine. Pairs with a large prime in `p` or `q`
   (44100 -> 47999 has `p = 47999`) give huge blocks and fall back to a slow generic DFT stage for that prime.
@@ -527,7 +655,10 @@ What "bit-identical" means here, and how it is checked:
 - **Latency.** The default mode buffers a whole block: 0.3-0.4 s, up to 0.6 s for pairs like 44.1 -> 32 kHz.
   The short mode brings it to 17-60 ms at the cost of speed. libsoxr has a few ms at much lower memory; for a
   live chain where every millisecond counts, LXSRC is not the right tool.
-- **Memory.** A few MB per instance in the default mode (double), half in the float build.
+- **Memory.** A few MB per instance in the default mode (double), half in the float build, 55-59 % of
+  that for mono.
+- **The tool works on whole files in memory:** the file, its samples decoded to double (8 bytes per sample) and
+  the converted output. Fine for songs and albums, not for days of audio.
 - **The generic C path is slower than it could be.** On x86-64 and AArch64 it is never chosen automatically,
   but on other architectures it is the only path, and it is 3-8 % slower than the C99-complex code of 1.0
   compiled the same way (see the CPU table).
@@ -559,8 +690,8 @@ What "bit-identical" means here, and how it is checked:
   through ctypes and libsoxr through ffmpeg (`aresample=44100:resampler=soxr:precision=33:cutoff=0.995:tsf=dblp`,
   float64 pipes) and python-soxr 1.0.0 (libsoxr 0.1.3-14, VHQ, float64).
 - **Scripts:** `bench/compare.py` (comparison, writes `bench/results/*.json`), `bench/make_table.py` (tables),
-  `bench/lxsrc_bench.c` (C speed and consistency tool), `tests/lxsrc_selftest.c`,
-  `tests/run_aarch64_qemu.sh`.
+  `bench/lxsrc_bench.c` (C speed and consistency tool, `-n 1` for mono), `tests/lxsrc_selftest.c`,
+  `tests/run_aarch64_qemu.sh`, `tests/check_readers.py` and `tests/lxio_fuzz.c` (the readers of the tool).
 - **Not measured:** ARM speed. NEON was checked for correctness and bit-identity under qemu-user only, and
   emulated timings mean nothing, so there are no ARM speed numbers here. Speed on older x86 CPUs without AVX2 is
   represented by forcing the SSE2 path on this CPU; a real old CPU will be slower in absolute terms.

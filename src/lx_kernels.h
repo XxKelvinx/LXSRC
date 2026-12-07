@@ -240,8 +240,39 @@ static void LX_F(to_double)(double *LX_RESTRICT y, const R *LX_RESTRICT x, long 
     for (long i = 0; i < n; i++) y[i] = (double)x[i];
 }
 
+/* Mono split steps (see block_mono() in lxsrc.c). Element-wise over k with the mirrored index M-k (P-k); the
+ * same operations for every k on every path. Forward, with A = C[k] + conj(C[M-k]), B = C[k] - conj(C[M-k]):
+ * X[k] = (A + W^k (-i B)) / 2, Y[k] = H[k] X[k]. */
+static void LX_F(rsplit_f)(R *LX_RESTRICT Y, const R *LX_RESTRICT C, const R *LX_RESTRICT tw, const R *LX_RESTRICT h,
+                           long M, long k0, long k1)
+{
+    for (long k = k0; k < k1; k++) {
+        const long j = M - k;
+        const R cr = C[2 * k], ci = C[2 * k + 1], dr = C[2 * j], di = C[2 * j + 1];
+        const R ar = cr + dr, ai = ci - di, br = cr - dr, bi = ci + di;
+        const R wr = tw[2 * k], wi = tw[2 * k + 1], nbr = -br;
+        const R tr = CMUL_RE(wr, wi, bi, nbr), ti = CMUL_IM(wr, wi, bi, nbr);
+        Y[2 * k] = h[2 * k] * ((R)0.5 * (ar + tr));
+        Y[2 * k + 1] = h[2 * k + 1] * ((R)0.5 * (ai + ti));
+    }
+}
+
+/* Inverse: E = Y[k] + conj(Y[P-k]), O = (Y[k] - conj(Y[P-k])) V^k, D[k] = E + i O. */
+static void LX_F(rsplit_b)(R *LX_RESTRICT D, const R *LX_RESTRICT Y, const R *LX_RESTRICT tw, long P, long k0, long k1)
+{
+    for (long k = k0; k < k1; k++) {
+        const long j = P - k;
+        const R yr = Y[2 * k], yi = Y[2 * k + 1], vr = Y[2 * j], vi = Y[2 * j + 1];
+        const R er = yr + vr, ei = yi - vi, fr = yr - vr, fi = yi + vi;
+        const R wr = tw[2 * k], wi = tw[2 * k + 1];
+        const R orr = CMUL_RE(fr, fi, wr, wi), oi = CMUL_IM(fr, fi, wr, wi);
+        D[2 * k] = er - oi; D[2 * k + 1] = ei + orr;
+    }
+}
+
 #ifndef LX_NO_TABLE
 const lx_kernels LX_F(lx_kernels) = {
-    LX_KID, LX_F(fft), LX_F(window), LX_F(mul), LX_F(to_float), LX_F(window_d), LX_F(to_double)
+    LX_KID, LX_F(fft), LX_F(window), LX_F(mul), LX_F(to_float), LX_F(window_d), LX_F(to_double),
+    LX_F(rsplit_f), LX_F(rsplit_b)
 };
 #endif
