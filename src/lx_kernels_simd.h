@@ -198,5 +198,5 @@ static void LX_F(vfft)(const lxfft *P, R *LX_RESTRICT x, R *LX_RESTRICT work)
 }
 
 const lx_kernels LX_F(lx_kernels) = {
-    LX_KID, LX_F(vfft), LX_F(window), LX_F(mul), LX_F(to_float)
+    LX_KID, LX_F(vfft), LX_F(window), LX_F(mul), LX_F(to_float), LX_F(window_d), LX_F(to_double)
 };

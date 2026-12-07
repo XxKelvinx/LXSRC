@@ -58,6 +58,9 @@ typedef struct lx_kernels {
     void (*window)(lxfft_real *LX_RESTRICT z, const lxfft_real *LX_RESTRICT w, const float *LX_RESTRICT x, long n);
     void (*mul)(lxfft_real *LX_RESTRICT z, const lxfft_real *LX_RESTRICT h, const lxfft_real *LX_RESTRICT x, long n);
     void (*to_float)(float *LX_RESTRICT y, const lxfft_real *LX_RESTRICT x, long n);
+    /* 1.2: 64-bit input and output (element-wise, the same operations on every path) */
+    void (*window_d)(lxfft_real *LX_RESTRICT z, const lxfft_real *LX_RESTRICT w, const double *LX_RESTRICT x, long n);
+    void (*to_double)(double *LX_RESTRICT y, const lxfft_real *LX_RESTRICT x, long n);
 } lx_kernels;
 
 /* CPU dispatch (lx_cpu.c) */

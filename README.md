@@ -1,7 +1,8 @@
 # LXSRC
 
 LXSRC is my spectral audio sample rate converter. It is plain C with its own FFT, no dependencies, and it does
-one thing: stereo float32 from one fixed rate to another, as exactly as float32 output allows, and fast.
+one thing: stereo audio from one fixed rate to another, as exactly as the output format allows, and fast. Input
+float32 or float64; output float32, or float64 in the profile "max 64 bit".
 I wrote it for my audio codec LX-VOXEL, where every input file that is not at 48 kHz goes through it.
 
 The short version:
@@ -17,6 +18,12 @@ The short version:
   (generic C, SSE2, AVX2, NEON) and every compiler I tried give the same output bits.
 - **Cost:** latency of about 0.3-0.4 s in the default mode (40 ms in the short mode), and a few MB of memory
   per instance. If you need low latency, read [Limits](#limits) first.
+- **64 bit (1.2):** every profile takes float64 input. The profile **"max 64 bit"** keeps the whole path in double
+  from float64 input to float64 output; at 96 -> 44.1 kHz its error, alias and stopband figures in the
+  HydrogenAudio-style tests are all below -180 dB (most below -195 dB), level with libsoxr at its highest
+  precision in double; only its ringing after a sweep crosses Nyquist is longer than libsoxr's. It costs 1.2 s
+  latency and runs at about half the speed of the default profile (1,100x realtime at 44.1 <-> 48 kHz on one
+  core). See [Profile "max 64 bit"](#profile-max-64-bit).
 
 ## Results
 
@@ -131,6 +138,149 @@ What I read from this:
 Resamplers I did not have on this machine and therefore did not measure: libsamplerate (SRC), r8brain-free-src,
 zita-resampler, SoX's command line tool (it uses libsoxr, so it should match the libsoxr rows).
 
+### Profile "max 64 bit"
+
+New in 1.2. Float64 in, float64 out, and everything in between in double: window, taper and twiddle tables, both
+transforms and the streaming buffer; there is no overlap-add, every output frame comes from exactly one block.
+Settings: passband up to min(fs)/2 - 100 Hz (21950 Hz at 44.1 kHz, the -0.1 dB point of libsoxr at precision 33
+and cutoff 0.995), guard 400 ms (40 cycles of the 100 Hz taper instead of 13), Hann edge only on the outer eighth
+of the guard instead of the outer half, block length the smallest even 2^a 3^b 5^c that holds four guards
+(instead of the next power of two).
+
+Why these settings: with float64 in and out the remaining error of LXSRC is the part of the taper's impulse
+response that the block edges cut off. It is largest for loud tones inside the taper. Measured at 96 -> 44.1 kHz
+with 22 tones at -6 dBFS from 21.5 to 22.6 kHz, error against the same Planck filter applied to the whole signal
+in one FFT, dBFS:
+
+| Taper width | Guard (taper cycles) | Hann edge | Max error | RMS error |
+|---:|---:|---|---:|---:|
+| 250 Hz (default) | 13 | outer half | -114.3 | -143.8 |
+| 40 Hz (max) | 13 | outer half | -135.1 | -166.1 |
+| 100 Hz | 20 | outer half | -135.6 | -171.6 |
+| 100 Hz | 30 | outer half | -162.3 | -194.9 |
+| 100 Hz | 40 | outer half | -183.5 | -216.1 |
+| 100 Hz | 30 | outer eighth | -183.1 | -214.6 |
+| **100 Hz** | **40** | **outer eighth** | **-208.3** | **-239.9** |
+
+The shorter Hann edge leaves a longer flat part of the window for the same guard and is worth about 20 dB; a
+rectangular window (no edge at all) was worse for noise up to 21 kHz (-246 instead of -304 dB error at 30 cycles).
+For noise band-limited to 21 kHz the error of the chosen setting is -311 dB (max) and -324 dB (RMS). In music
+the default profile is already far below the float32 floor; the long guard is for signals with strong content
+right at Nyquist.
+
+HydrogenAudio-style tests ("Sample Rate Conversion Comparison", all 14 tests rebuilt in RAM), 96 -> 44.1 kHz.
+LXSRC default and max get float32 in and out, "max 64 bit" float64 in and out; SoX double = libsoxr through
+ffmpeg, precision 33, cutoff 0.995, float64 pipes. dB; lower is better unless noted.
+
+| Test | LXSRC default | LXSRC max | LXSRC max 64 bit | SoX double |
+|---|---:|---:|---:|---:|
+| 1 Bit depth: error re signal, float64 input (format noise about -327) | -150.3 | -150.3 | **-303.6** | -213.3 |
+| 1 Bit depth: error re signal, int32 input (format noise -177.5) | -150.3 | -150.3 | **-208.5** | -206.6 |
+| 1 Bit depth: error re signal, float32 input (format noise -152.0) | -152.0 | -152.0 | **-182.4** | -181.5 |
+| 2 Delay (output samples) | 0 | 0 | 0 | 0 |
+| 8 Impulse frequency: gain at 22050 Hz | -128.5 | -156.0 | -198.1 | **-201.5** |
+| 8 max gain 22050-22100 Hz | -127.9 | -130.4 | -196.9 | **-210.8** |
+| 8 max gain 22.1-24 kHz | -135.4 | -149.8 | **-216.7** | -216.6 |
+| 8 max gain 24-30 kHz | -164.0 | -171.7 | **-247.9** | -242.4 |
+| 8 max gain 30-960 kHz | -139.5 | -131.1 | **-260.6** | -214.2 |
+| 8 max gain 0.96-7.06 MHz | -123.1 | -125.6 | **-254.3** | -238.9 |
+| 8 median stopband 22.1-960 kHz | -180.7 | -179.1 | -300.3 | **-323.4** |
+| 9 ringing above -100 dB (ms, each side) | 13.5 | 66.4 | 31.6 | 33.2 |
+| 9 ringing above -140 dB (ms, each side) | 37.9 | 175.0 | 82.0 | **48.4** |
+| 10 phase, max deviation to 20 kHz (degrees) | 1.7e-7 | 4.4e-8 | **2.0e-14** | 3.5e-14 |
+| 11 passband ripple 20 Hz-20 kHz (dB peak-peak) | 4.6e-8 | 2.7e-8 | **7.3e-12** | 2.5e-3 |
+| 12 -0.1 / -3 / -100 dB points (Hz) | 21844 / 21898 / 22030 | 22017 / 22025 / 22046 | 21967 / 21989 / 22041 | 21968 / 21988 / 22039 |
+| 3 sweep to 22 kHz: strongest artefact beside the line | -169.0 | -169.3 | -205.5 | -205.5 |
+| 4 sweep to 44 kHz: level 50 ms after crossing Nyquist | -119.3 | -48.5 | -75.5 | **-119.1** |
+| 4 sweep to 44 kHz: level 0.21 s after crossing Nyquist | -174.3 | -99.3 | -149.6 | **-196.4** |
+| 5 aliasing: alias of a 23 kHz tone at 21.1 kHz | -244.2 | -243.2 | **-273.8** | -238.3 |
+| 6 Nyquist filter: noise -3 dB point (Hz) | 21921 | 22028 | 21996 | 21985 |
+| 7 intermodulation: difference to ideal, RMS (dBFS) | -158.7 | -158.7 | **-235.4** | -219.0 |
+| 7 intermodulation: largest spurious line (dBFS per bin) | -179.8 | -179.8 | **-245.3** | -225.2 |
+| 13 gapless: stream split vs. one piece (max difference) | 0 | 0 | 0 | 0 (python-soxr VHQ) |
+| 14 alias rejection: worst component re tone, all 205 tones | -128.6 | -141.9 | **-219.4** | -214.8 |
+| 14 alias rejection: worst, tones 21.5-22.6 kHz left out | -161.7 | -161.7 | **-219.4** | -214.8 |
+| 14 alias rejection: median | -173.7 | -173.8 | **-226.3** | -221.7 |
+
+- Every figure of "max 64 bit" is below -180 dB except the ringing after a sweep crosses Nyquist (test 4, see
+  below), and most are at or below the SoX double values. The side lines of tones at the band edge (test 14,
+  21.5-22.6 kHz, -124 to -142 dB in the float32 profiles) are gone: the worst component of any tone is -219.4 dB.
+- In the bit-depth rows with float32 and int32 input, what is left (-182.4 and -208.5 dB) is the input's own
+  rounding noise between 21.95 and 22.05 kHz, which the ideal brick-wall reference keeps and the taper removes;
+  SoX shows the same. With float64 input the error is -303.6 dB.
+- Where SoX is still better: the stopband right above Nyquist (22050-22100 Hz: -196.9 against -210.8 dB, median
+  stopband -300 against -323 dB) and the ringing. The Planck taper is smooth but its impulse response is not
+  time-limited; libsoxr's windowed-sinc filter is. A sweep that crosses Nyquist leaves a ringing at 22.04 kHz that
+  is -75.5 dB 50 ms later and -149.6 dB after 0.21 s (SoX -119.1 and -196.4 dB). That is the price of the narrow
+  100 Hz transition, not of the arithmetic; the default profile (250 Hz) rings less (-119.3 dB after 50 ms).
+- The bit-depth rows with int16/int24 input are limited by the input format for every candidate and not listed.
+
+Speed and latency (one thread, pinned to one performance core, 60 s synthetic signal, best of 7, `lxsrc_bench`,
+AVX2 path; "max 64 bit" timed with float64 in and out):
+
+| Profile | 44.1 -> 48 | 48 -> 44.1 | 48 -> 96 | 96 -> 48 | 96 -> 44.1 | `lxsrc_latency_in()` | Latency measured |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| default | 2207x | 2163x | 1234x | 1231x | 1293x | 289-373 ms | 239-334 ms |
+| max | 1276x | 1287x | 582x | 574x | 649x | 1040-1380 ms | 380-756 ms |
+| max 64 bit | 1114x | 1128x | 524x | 515x | 548x | 1200 ms | 1000 ms |
+
+"Latency measured" is the streaming test of `bench/compare.py` (1 ms chunks, one impulse); the worst case is
+`lxsrc_latency_in()`. "max 64 bit" runs at 0.42-0.51x the speed of the default profile and 0.84-0.90x the speed
+of max. Memory per instance: about 12 MB at 44.1 <-> 48 kHz, 20 MB at 96 -> 44.1 kHz (computed from the
+allocations).
+
+### Graphs: 32 bit and 64 bit preset
+
+The HydrogenAudio-style tests from the table above as pictures, 96 -> 44.1 kHz, for the two presets:
+**32 bit** = the default profile with float32 in and out (orange), **64 bit** = the profile "max 64 bit" with
+float64 in and out (cyan). Next to them libsoxr at its highest precision in double (precision 33, cutoff 0.995,
+through ffmpeg; also with float32 in and out where that matters) as the reference. All signals are made and
+measured in RAM; the numbers on the pictures are the ones in the table.
+
+**Bit depth.** Error against the exact result for 16, 24 and 32-bit integer, float32 and float64 input, with the rounding noise of
+each input format as the white line. The 32 bit preset sits on the float32 floor; the 64 bit preset follows the
+input down to -304 dB with float64 input.
+
+![Bit depth](docs/img/01_bit_depth.png)
+
+**Sweep** 0 to 22 kHz and the extended sweep to 44 kHz. Nothing beside the line in either preset; above Nyquist
+the 64 bit preset (100 Hz taper) rings longer than the 32 bit preset (250 Hz taper) and than libsoxr.
+
+![Spectrogram](docs/img/03_spectrogram.png)
+![Spectrogram, extended](docs/img/04_spectrogram_extended.png)
+
+**Aliasing and Nyquist filter.** A 23 kHz tone over -146 dBFS/Hz noise: no alias at 21.1 kHz, and where the noise
+stops.
+
+![Aliasing](docs/img/05_aliasing.png)
+![Nyquist filter](docs/img/06_nyquist_filter.png)
+
+**Intermodulation.** 64.6 Hz + 6998 Hz, and the difference to the analytic result.
+
+![Intermodulation](docs/img/07_intermodulation.png)
+![Intermodulation, difference](docs/img/07b_intermodulation_difference.png)
+
+**Impulse.** Frequency response, impulse response, its envelope, phase, passband and transition band.
+
+![Impulse frequency](docs/img/08_impulse_frequency.png)
+![Impulse response](docs/img/09_impulse_response.png)
+![Impulse ringing envelope](docs/img/09b_impulse_ringing_envelope.png)
+![Impulse phase](docs/img/10_impulse_phase.png)
+![Passband](docs/img/11_impulse_passband.png)
+![Passband, zoom](docs/img/11b_impulse_passband_zoom.png)
+![Transition band](docs/img/12_impulse_transition.png)
+![Transition band, deep](docs/img/12b_impulse_transition_deep.png)
+
+**Gapless.** A 997 Hz sine cut at input sample 96137 into two files: each resampled alone and joined (pictures),
+and as one running stream, which gives exactly the one-piece output in both presets.
+
+![Gapless sine](docs/img/13_gapless_sine.png)
+![Gapless, frequency](docs/img/13b_gapless_frequency.png)
+
+**Alias rejection.** 205 tones from 20 Hz to 48 kHz, worst spurious component of the whole output per tone.
+
+![Alias rejection](docs/img/14_alias_rejection.png)
+
 ### Older measurements (other machine)
 
 These are from the 1.0 README, measured on a 2.1 GHz Xeon VM with whole songs; they are not comparable with the
@@ -204,6 +354,9 @@ In short (measured, see [Results](#results)):
 - Flat within 0.1 dB up to 21.83 kHz at 44.1 <-> 48 kHz (250 Hz below Nyquist), 23.76 kHz at 48 <-> 96 kHz.
 - Alias rejection -150 to -158 dB in double (self test, tones between the two Nyquist frequencies).
 - Linear phase, no delay in the offline output (lag 0 in every measurement).
+- Profile "max 64 bit" (float64 in and out): passband SNR 219-223 dB, alias residue -212 to -218 dB in the same
+  self test (the tones themselves are computed with libm `sin()` from rounded phases, which limits what this test
+  can show; the HydrogenAudio-style tests above go further down).
 
 The self test checks this on every build for ten rate pairs including 8 -> 48, 192 -> 48, 88.2 -> 48 and the
 awkward 48 -> 44 kHz (which needs a radix-11 FFT stage):
@@ -219,6 +372,11 @@ accuracy 192000 ->  48000 default: passband SNR  151.7 dB (tones up to 23553 Hz)
 accuracy  48000 ->  44000 default: passband SNR  149.3 dB (tones up to 21569 Hz), alias residue -151.6 dB
 accuracy  44100 ->  48000 short  : passband SNR  147.1 dB (tones up to 20826 Hz)
 accuracy  44100 ->  48000 max    : passband SNR  148.9 dB (tones up to 21827 Hz)
+accuracy  44100 ->  48000 max64  : passband SNR  219.1 dB (tones up to 21768 Hz)
+accuracy  48000 ->  44100 max64  : passband SNR  219.4 dB (tones up to 21768 Hz), alias residue -214.6 dB
+accuracy  96000 ->  44100 max64  : passband SNR  220.6 dB (tones up to 21768 Hz), alias residue -217.5 dB
+accuracy  48000 ->  96000 max64  : passband SNR  222.0 dB (tones up to 23702 Hz)
+accuracy 192000 ->  48000 max64  : passband SNR  223.3 dB (tones up to 23702 Hz), alias residue -212.2 dB
 ```
 
 Whether any of this is audible compared with a good conventional resampler is a different question; at 44.1
@@ -243,6 +401,19 @@ lxsrc_destroy(s);
 
 /* a whole buffer at once, on 4 threads (bit-identical to the streaming result) */
 long nout = lxsrc_offline(44100, 48000, NULL, x, nin, y, 4);
+
+/* 64-bit input, float32 output: any profile */
+long n2 = lxsrc_push_f64(s, xd, chunk, y);              /* xd: double, interleaved */
+long n3 = lxsrc_offline_f64(44100, 48000, NULL, xd, nin, y, 4);
+
+/* 64-bit input and output: only the profile "max 64 bit" */
+lxsrc *m = lxsrc_create_profile(96000, 44100, LXSRC_PROFILE_MAX64);
+double *yd = malloc(sizeof(double) * 2 * lxsrc_max_out(m, chunk));
+long k = lxsrc_push_f64_f64(m, xd, chunk, yd);           /* -1 on an instance of any other profile */
+double *td = malloc(sizeof(double) * 2 * lxsrc_max_out(m, 0));
+k = lxsrc_flush_f64(m, td);
+lxsrc_destroy(m);
+long n4 = lxsrc_offline_f64_f64(96000, 44100, LXSRC_PROFILE_MAX64, xd, nin, yd2, 4);
 ```
 
 - `lxsrc_create()` returns NULL for invalid rates, a passband outside (0, Nyquist) or when memory runs out.
@@ -250,22 +421,32 @@ long nout = lxsrc_offline(44100, 48000, NULL, x, nin, y, 4);
 - `lxsrc_latency_in()` is the delay in input frames; `lxsrc_dimensions()` gives the block geometry.
 - Callers with their own thread pool use `lxsrc_offline_frames()`, `lxsrc_offline_blocks()` and
   `lxsrc_offline_range(s, x, nin, y, b0, b1)`; disjoint block ranges may run at the same time on one instance.
+- 64-bit output (`lxsrc_push_f64_f64()`, `lxsrc_flush_f64()`, `lxsrc_offline_f64_f64()`,
+  `lxsrc_offline_range_f64_f64()`) exists only in the profile "max 64 bit". Any other instance returns -1 and
+  writes nothing; nothing is converted silently. float32 and float64 pushes may be mixed on one stream.
+- Profiles: `lxsrc_create_profile(fs_in, fs_out, LXSRC_PROFILE_DEFAULT | _SHORT | _MAX | _MAX64)`;
+  `lxsrc_profile_cfg()` gives the settings of a profile, `lxsrc_profile_of()` the profile of an instance.
+  `lxsrc_create()` with a `lxsrc_cfg` stays as it was (profile `LXSRC_PROFILE_CUSTOM`, float32 output).
 - Configuration (`lxsrc_cfg`, all zero = default):
   - `passband_hz`: exact up to here; 0 = lower Nyquist - 250 Hz.
   - `guard_ms`: block edge guard; 0 = derived from the taper width (13 cycles).
   - `core_out`: output frames per block; 0 = 16384.
 
-### Modes
+### Modes (profiles)
 
-| Mode | Settings | Latency (44.1 -> 48) | Passband SNR | Memory (double) |
-|---|---|---:|---:|---:|
-| default | all 0 | 373 ms | ~149 dB | ~2.9 MB |
-| short / live | `passband_hz = 21000`, `core_out = 1024` | 40 ms | ~147 dB | ~0.4 MB |
-| max | `passband_hz = fn - 40` (22010 Hz at 44.1 <-> 48) | 1380 ms | ~149 dB | ~11.5 MB |
+| Mode | Settings | Output | Latency (44.1 -> 48) | Passband SNR | Memory (double) |
+|---|---|---|---:|---:|---:|
+| default | all 0 | float32 | 373 ms | ~149 dB | ~3.2 MB |
+| short / live | `passband_hz = 21000`, `core_out = 1024` | float32 | 40 ms | ~147 dB | ~0.4 MB |
+| max | `passband_hz = fn - 40` (22010 Hz at 44.1 <-> 48) | float32 | 1380 ms | ~149 dB | ~12.7 MB |
+| max 64 bit | `passband_hz = fn - 100`, `guard_ms = 400`, `core_out = 32768`, short window edge, 5-smooth blocks | float32 or float64 | 1200 ms | ~219 dB | ~11.9 MB |
 
 The latency column is `lxsrc_latency_in()`, the SNR column is from the self test (tones up to the passband
-edge), memory is what one instance allocates (tables, FFT plans, buffers; computed from the block sizes).
-The short mode costs speed: see the table above.
+edge; float64 in and out for "max 64 bit"), memory is what one instance allocates (tables, FFT plans, buffers;
+computed from the block sizes; 1.2 keeps the streaming input in double, which adds 2 * Nin * 4 bytes to every
+profile). The short mode costs speed: see the table above. "max 64 bit" is only available through
+`lxsrc_create_profile()`, because its window edge and block length are not `lxsrc_cfg` settings; it does not
+exist in the `-DLXSRC_F32` build.
 
 ## Building
 
@@ -322,10 +503,12 @@ What "bit-identical" means here, and how it is checked:
   (`src/lx_math.c`), not with the system libm, whose last bit differs between platforms.
 - The self test checks streaming (random chunk sizes, including single frames) = offline = 3 threads = blocks
   processed out of order, every available path = generic C, and compares 64-bit hashes of the output of 14
-  rate pairs and modes with recorded reference values. Those reference values match on:
+  rate pairs and modes with recorded reference values (since 1.2 also 3 cases with float64 input and 6 rate
+  pairs of the profile "max 64 bit" with float64 output). Those reference values match on:
   x86-64 with GCC 16.1 (MinGW-w64), Clang 19.1 (MinGW and MSVC targets) and MSVC 19.44 (`cl`), each
   with every path; GCC at `-O0` and with vectorisation switched off; AArch64 with GCC 14.2 and glibc (NEON
-  and generic-only builds), run under qemu-user. Both the double and the float build.
+  and generic-only builds), run under qemu-user. Both the double and the float build. The 14 hashes of the
+  float32 API are the same in 1.1.0 and 1.2.0.
 - Without `-ffp-contract=off`, the float32 build gives different bits (I checked: 0 of 14 hashes match with
   FMA contraction on AVX2). The double build happened to stay identical in that test because its 1-ulp
   differences in double rarely survive the rounding to float32 output, but that is luck, not a guarantee.
@@ -334,8 +517,9 @@ What "bit-identical" means here, and how it is checked:
 
 ## Limits
 
-- **Stereo float32 interleaved only.** Mono: copy to both channels (it costs nothing extra, the FFT is complex
-  anyway), or feed a mono signal as left with silent right. More than two channels: one instance per pair.
+- **Stereo interleaved only**, float32 or float64 (64-bit output only in the profile "max 64 bit"). Mono: copy
+  to both channels (it costs nothing extra, the FFT is complex anyway), or feed a mono signal as left with silent
+  right. More than two channels: one instance per pair.
 - **Fixed rational rates only.** The block length is a multiple of `q = fs_in / gcd(fs_in, fs_out)` and the
   output block a multiple of `p`. For the usual rates that is fine. Pairs with a large prime in `p` or `q`
   (44100 -> 47999 has `p = 47999`) give huge blocks and fall back to a slow generic DFT stage for that prime.
@@ -370,6 +554,10 @@ What "bit-identical" means here, and how it is checked:
   Before that, the best integer lag within +-64 samples is applied; it was 0 for every resampler.
 - **Speed:** wall time of the resampling call only (input already in memory), best of 7 runs (3 for the slow
   ones), 60 s of the music at the source rate.
+- **HydrogenAudio-style tests (profile "max 64 bit"):** a Python script outside this repository that rebuilds the
+  14 tests of the HydrogenAudio "Sample Rate Conversion Comparison" page at 96 -> 44.1 kHz in RAM, with LXSRC
+  through ctypes and libsoxr through ffmpeg (`aresample=44100:resampler=soxr:precision=33:cutoff=0.995:tsf=dblp`,
+  float64 pipes) and python-soxr 1.0.0 (libsoxr 0.1.3-14, VHQ, float64).
 - **Scripts:** `bench/compare.py` (comparison, writes `bench/results/*.json`), `bench/make_table.py` (tables),
   `bench/lxsrc_bench.c` (C speed and consistency tool), `tests/lxsrc_selftest.c`,
   `tests/run_aarch64_qemu.sh`.

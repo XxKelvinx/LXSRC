@@ -1,13 +1,16 @@
 /* SPDX-License-Identifier: MIT */
 /* LXSRC - spectral audio resampler (block-wise trigonometric reconstruction with a Planck taper).
  *
- * Stereo float32 interleaved in and out. Streaming with any chunk size gives the same bits as the offline
+ * Stereo interleaved. Input float32 or float64 (every profile), output float32 (every profile) or float64 (only
+ * the profile LXSRC_PROFILE_MAX64, "max 64 bit"). Streaming with any chunk size gives the same bits as the offline
  * functions, with any number of threads. The default build also gives the same bits on every CPU path
  * (generic C, SSE2, AVX2, NEON) and with every compiler that keeps IEEE semantics (no -ffast-math, no FMA
  * contraction).
  *
- * Precision: double by default (about 150 dB, the float32 limit of the output). With -DLXSRC_F32 the transforms
- * run in single precision (faster, about 135 dB). */
+ * Precision: double transforms by default (about 150 dB with float32 output, the limit of the format). The profile
+ * "max 64 bit" keeps the whole path in double from 64-bit input to 64-bit output and a longer guard, so its error
+ * stays below -180 dB (see README for the measured numbers and the price in latency and speed). With -DLXSRC_F32
+ * the transforms run in single precision (faster, about 135 dB); that build has no "max 64 bit" profile. */
 #ifndef LXSRC_H
 #define LXSRC_H
 #ifdef __cplusplus
@@ -15,9 +18,10 @@ extern "C" {
 #endif
 
 #define LXSRC_VERSION_MAJOR 1
-#define LXSRC_VERSION_MINOR 1
+#define LXSRC_VERSION_MINOR 2
 #define LXSRC_VERSION_PATCH 0
 #define LXSRC_HAVE_CPU_API 1
+#define LXSRC_HAVE_F64_API 1
 
 typedef struct lxsrc lxsrc;
 
@@ -39,6 +43,25 @@ long   lxsrc_max_out(const lxsrc *s, long nin);
 /* Block geometry: FFT input length, guard on each side (input frames), output frames per block. */
 void   lxsrc_dimensions(const lxsrc *s, long *window, long *guard, long *core);
 
+/* Profiles. lxsrc_create(fs_in, fs_out, NULL) is LXSRC_PROFILE_DEFAULT; lxsrc_create() with an own cfg gives
+ * LXSRC_PROFILE_CUSTOM. Only LXSRC_PROFILE_MAX64 allows 64-bit output; it does not exist in -DLXSRC_F32 builds
+ * (lxsrc_create_profile() returns NULL there). */
+enum { LXSRC_PROFILE_CUSTOM = -1, LXSRC_PROFILE_DEFAULT = 0, LXSRC_PROFILE_SHORT = 1, LXSRC_PROFILE_MAX = 2,
+       LXSRC_PROFILE_MAX64 = 3 };
+/* Filter parameters of a profile for these rates (0 = ok, -1 = unknown profile). For MAX64 this gives only the
+ * filter; the 64-bit output needs an instance from lxsrc_create_profile(). */
+int    lxsrc_profile_cfg(int profile, long fs_in, long fs_out, lxsrc_cfg *cfg);
+lxsrc *lxsrc_create_profile(long fs_in, long fs_out, int profile);   /* NULL: as lxsrc_create, or unknown profile */
+int    lxsrc_profile_of(const lxsrc *s);
+
+/* 64-bit input, float32 output: every profile. Same semantics as lxsrc_push(); end the stream with lxsrc_flush().
+ * float32 and float64 pushes may be mixed on one stream. */
+long   lxsrc_push_f64(lxsrc *s, const double *x, long nin, float *y);
+/* 64-bit input and output: only instances from lxsrc_create_profile(..., LXSRC_PROFILE_MAX64). Any other instance
+ * returns -1 and nothing is consumed or written. lxsrc_flush_f64() ends such a stream with 64-bit output. */
+long   lxsrc_push_f64_f64(lxsrc *s, const double *x, long nin, double *y);
+long   lxsrc_flush_f64(lxsrc *s, double *y);
+
 /* Offline over a whole buffer, blocks spread over 'threads' threads (native threads; 1 = calling thread). */
 long   lxsrc_offline(long fs_in, long fs_out, const lxsrc_cfg *cfg, const float *x, long nin, float *y, int threads);
 /* Offline in pieces, for callers that bring their own threads. The blocks are independent:
@@ -47,6 +70,13 @@ long   lxsrc_offline(long fs_in, long fs_out, const lxsrc_cfg *cfg, const float 
 long   lxsrc_offline_frames(const lxsrc *s, long nin);
 long   lxsrc_offline_blocks(const lxsrc *s, long nin);
 void   lxsrc_offline_range(const lxsrc *s, const float *x, long nin, float *y, long b0, long b1);
+/* The same with 64-bit input (float32 output, every profile) ... */
+long   lxsrc_offline_f64(long fs_in, long fs_out, const lxsrc_cfg *cfg, const double *x, long nin, float *y, int threads);
+void   lxsrc_offline_range_f64(const lxsrc *s, const double *x, long nin, float *y, long b0, long b1);
+/* ... and with 64-bit input and output: profile must be LXSRC_PROFILE_MAX64 (else -1), the instance must come from
+ * lxsrc_create_profile(..., LXSRC_PROFILE_MAX64) (else -1, nothing written). */
+long   lxsrc_offline_f64_f64(long fs_in, long fs_out, int profile, const double *x, long nin, double *y, int threads);
+int    lxsrc_offline_range_f64_f64(const lxsrc *s, const double *x, long nin, double *y, long b0, long b1);
 
 /* CPU paths. One build carries every path its architecture can use and picks the best one at run time.
  * All paths give the same output bits. The environment variable LXSRC_CPU (generic, sse2, avx2, neon) or

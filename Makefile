@@ -67,7 +67,7 @@ $(BUILD)/lx_kern_avx2.o: src/lx_kern_avx2.c $(HDR) | $(BUILD)
 $(BUILD)/liblxsrc.a: $(OBJ)
 	$(AR) rcs $@ $^
 
-$(BUILD)/lxsrc_selftest$(EXE): tests/lxsrc_selftest.c tests/golden_f64.inc tests/golden_f32.inc $(BUILD)/liblxsrc.a
+$(BUILD)/lxsrc_selftest$(EXE): tests/lxsrc_selftest.c tests/golden_f64.inc tests/golden_f32.inc tests/golden_in64_f64.inc tests/golden_in64_f32.inc tests/golden_max64.inc $(BUILD)/liblxsrc.a
 	$(CC) $(CFLAGS_ALL) -Itests $< $(BUILD)/liblxsrc.a -o $@ $(LDLIBS)
 
 $(BUILD)/lxsrc_bench$(EXE): bench/lxsrc_bench.c $(BUILD)/liblxsrc.a

@@ -4,10 +4,11 @@
  *   lxsrc_bench [options] fs_in fs_out
  *     -i FILE     raw stereo float32 interleaved input at fs_in (default: synthetic signal)
  *     -s SEC      length of the synthetic signal in seconds (default 60)
- *     -o FILE     write the offline output as raw stereo float32 (default: nothing is written)
+ *     -o FILE     write the offline output as raw stereo float32, float64 with -m max64 (default: nothing)
  *     -t N        threads for the multi-thread run (default 2)
  *     -r N        repetitions, the best time counts (default 5)
- *     -m MODE     default | short | max
+ *     -m MODE     default | short | max | max64 (64-bit in and out: the input is widened to double first,
+ *                 the time counts the double-in/double-out call only)
  *     -c PATH     force a CPU path: generic | sse42 | avx2 | neon
  *     -q          one line of output (for scripts)
  *
@@ -68,7 +69,7 @@ int main(int argc, char **argv)
         else if (o == 'c') cpu = v;
         ai += 2;
     }
-    if (argc - ai < 2) { fprintf(stderr, "usage: lxsrc_bench [-i in.f32] [-s sec] [-o out.f32] [-t threads] [-r reps] [-m default|short|max] [-c cpu] [-q] fs_in fs_out\n"); return 2; }
+    if (argc - ai < 2) { fprintf(stderr, "usage: lxsrc_bench [-i in.f32] [-s sec] [-o out.f32] [-t threads] [-r reps] [-m default|short|max|max64] [-c cpu] [-q] fs_in fs_out\n"); return 2; }
     long fi = atol(argv[ai]), fo = atol(argv[ai + 1]);
     lxsrc_cfg c; memset(&c, 0, sizeof c);
     double fnq = 0.5 * (double)(fi < fo ? fi : fo);
@@ -89,6 +90,54 @@ int main(int argc, char **argv)
         n = (long)(sec * fi); x = malloc(8 * (size_t)n); synth(x, n, fi);
     }
     long cap = (long)((long long)n * fo / fi) + 4 * 1048576;
+#ifdef LXSRC_HAVE_F64_API
+    if (!strcmp(mode, "max64")) {                                  /* 64-bit in and out */
+        double *xd = malloc(sizeof(double) * 2 * (size_t)n);
+        for (long i = 0; i < 2 * n; i++) xd[i] = x[i];
+        double *d1 = calloc(2 * (size_t)cap, 8), *d2 = calloc(2 * (size_t)cap, 8), *d3 = calloc(2 * (size_t)cap, 8);
+        double b1 = 1e30, b2 = 1e30, b3 = 1e30; long m = 0, got = 0, lat = 0;
+        for (int r = 0; r < reps; r++) {
+            double t0 = now(); m = lxsrc_offline_f64_f64(fi, fo, LXSRC_PROFILE_MAX64, xd, n, d1, 1); double t1 = now();
+            lxsrc_offline_f64_f64(fi, fo, LXSRC_PROFILE_MAX64, xd, n, d2, threads); double t2 = now();
+            if (m < 0) { fprintf(stderr, "max64 profile not available in this build\n"); return 3; }
+            if (t1 - t0 < b1) b1 = t1 - t0;
+            if (t2 - t1 < b2) b2 = t2 - t1;
+        }
+        for (int r = 0; r < (reps < 3 ? reps : 3); r++) {
+            lxsrc *s = lxsrc_create_profile(fi, fo, LXSRC_PROFILE_MAX64);
+            double *tmp = malloc(sizeof(double) * 2 * (size_t)lxsrc_max_out(s, 4800));
+            long i = 0; unsigned int rr = 1; got = 0;
+            double t3 = now();
+            while (i < n) {
+                rr = rr * 1103515245u + 12345u; long k = 1 + (long)((rr >> 8) % 4800u); if (k > n - i) k = n - i;
+                long g = lxsrc_push_f64_f64(s, xd + 2 * i, k, tmp); memcpy(d3 + 2 * got, tmp, 16 * (size_t)g); got += g; i += k;
+            }
+            double *tail = malloc(sizeof(double) * 2 * (size_t)lxsrc_max_out(s, 0));
+            long g = lxsrc_flush_f64(s, tail); memcpy(d3 + 2 * got, tail, 16 * (size_t)g); got += g;
+            double t4 = now();
+            if (t4 - t3 < b3) b3 = t4 - t3;
+            lat = lxsrc_latency_in(s);
+            free(tmp); free(tail); lxsrc_destroy(s);
+        }
+        double dur = (double)n / fi;
+        int same2 = got == m && !memcmp(d1, d2, 16 * (size_t)m), same3 = got == m && !memcmp(d1, d3, 16 * (size_t)m);
+        unsigned long long h = fnv(d1, 16 * (size_t)m);
+        if (quiet)
+            printf("%s %ld %ld %s 1T=%.1f %dT=%.1f stream=%.1f lat_ms=%.1f same=%d%d out=%ld hash=%016llx\n", pathname, fi, fo, mode,
+                   dur / b1, threads, dur / b2, dur / b3, 1e3 * lat / fi, same2, same3, m, h);
+        else
+            printf("path %s | %ld -> %ld Hz, mode %s (64-bit in and out), %.1f s input\n"
+                   "offline 1 thread: %.1fx realtime (%.2f ns per output frame)\n"
+                   "offline %d threads: %.1fx realtime\n"
+                   "streaming (random chunks): %.1fx realtime, latency %.1f ms\n"
+                   "output %ld frames (stream %ld), bit-identical offline/%dT: %s, offline/stream: %s, hash %016llx\n",
+                   pathname, fi, fo, mode, dur, dur / b1, 1e9 * b1 / (double)m, threads, dur / b2, dur / b3, 1e3 * lat / fi,
+                   m, got, threads, same2 ? "yes" : "NO", same3 ? "yes" : "NO", h);
+        if (out) { FILE *g = fopen(out, "wb"); fwrite(d1, 16, (size_t)m, g); fclose(g); }
+        free(x); free(xd); free(d1); free(d2); free(d3);
+        return same2 && same3 ? 0 : 1;
+    }
+#endif
     float *y1 = calloc(2 * (size_t)cap, 4), *y2 = calloc(2 * (size_t)cap, 4), *y3 = calloc(2 * (size_t)cap, 4);
     double b1 = 1e30, b2 = 1e30, b3 = 1e30; long m = 0, got = 0, lat = 0;
     for (int r = 0; r < reps; r++) {

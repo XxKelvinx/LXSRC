@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.16)
-project(lxsrc VERSION 1.1.0 LANGUAGES C)
+project(lxsrc VERSION 1.2.0 LANGUAGES C)
 
 option(LXSRC_F32 "Single-precision transforms (faster, about 135 dB)" OFF)
 option(LXSRC_GENERIC_ONLY "Build only the portable C path (no SIMD variants)" OFF)

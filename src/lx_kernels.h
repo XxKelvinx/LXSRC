@@ -228,8 +228,20 @@ static void LX_F(to_float)(float *LX_RESTRICT y, const R *LX_RESTRICT x, long n)
     for (long i = 0; i < n; i++) y[i] = (float)x[i];
 }
 
+/* 64-bit input: one rounding to R (none in the double build), then the same product as window(). Float input
+ * widened to double first gives exactly the bits of window(). */
+static void LX_F(window_d)(R *LX_RESTRICT z, const R *LX_RESTRICT w, const double *LX_RESTRICT x, long n)
+{
+    for (long i = 0; i < n; i++) z[i] = w[i] * (R)x[i];
+}
+
+static void LX_F(to_double)(double *LX_RESTRICT y, const R *LX_RESTRICT x, long n)
+{
+    for (long i = 0; i < n; i++) y[i] = (double)x[i];
+}
+
 #ifndef LX_NO_TABLE
 const lx_kernels LX_F(lx_kernels) = {
-    LX_KID, LX_F(fft), LX_F(window), LX_F(mul), LX_F(to_float)
+    LX_KID, LX_F(fft), LX_F(window), LX_F(mul), LX_F(to_float), LX_F(window_d), LX_F(to_double)
 };
 #endif

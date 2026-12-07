@@ -9,6 +9,8 @@ Run it pinned to one core for the speed numbers, e.g. on Windows:
     start /wait /b /affinity 1000 python bench/compare.py --music ...
 
 Nothing is written except the result file. LXSRC is loaded from build/f64 and build/f32 (make shared).
+"LXSRC f64 max64" is the profile "max 64 bit" (LXSRC 1.2): 64-bit input and output; the synthetic tests feed it
+float64 signals (the music clips are float32 sources for every candidate).
 
 Metrics
   music SNR <= 20 kHz : output vs. the ideal band-limited resampling of the whole clip (one big FFT in float64,
@@ -50,7 +52,21 @@ def load_lxsrc(prec):
     lib.lxsrc_cpu_active.restype = ctypes.c_int
     lib.lxsrc_cpu_name.restype = ctypes.c_char_p
     lib.lxsrc_build_info.restype = ctypes.c_char_p
+    if hasattr(lib, "lxsrc_offline_f64_f64"):           # LXSRC >= 1.2
+        dp = ctypes.POINTER(ctypes.c_double)
+        lib.lxsrc_offline_f64_f64.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_int, dp, ctypes.c_long, dp, ctypes.c_int]
+        lib.lxsrc_offline_f64_f64.restype = ctypes.c_long
+        lib.lxsrc_offline_f64.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.POINTER(LxCfg), dp, ctypes.c_long, fp, ctypes.c_int]
+        lib.lxsrc_offline_f64.restype = ctypes.c_long
+        lib.lxsrc_create_profile.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_int]
+        lib.lxsrc_create_profile.restype = ctypes.c_void_p
+        lib.lxsrc_push_f64_f64.argtypes = [ctypes.c_void_p, dp, ctypes.c_long, dp]
+        lib.lxsrc_push_f64_f64.restype = ctypes.c_long
+        lib.lxsrc_flush_f64.argtypes = [ctypes.c_void_p, dp]
+        lib.lxsrc_flush_f64.restype = ctypes.c_long
     return lib
+
+LXSRC_PROFILE_MAX64 = 3
 
 def lx_cfg(fi, fo, mode):
     c = LxCfg(0.0, 0.0, 0)
@@ -62,6 +78,18 @@ def lx_cfg(fi, fo, mode):
     return c
 
 def lx_resampler(lib, mode="default", threads=1, cpu="auto"):
+    if mode == "max64":                                  # 64-bit in and out
+        def run64(x, fi, fo):
+            lib.lxsrc_set_cpu_by_name(cpu.encode())
+            x = np.ascontiguousarray(x, dtype=np.float64)
+            n = x.shape[0]
+            y = np.empty((n * fo // fi, 2), dtype=np.float64)
+            dp = ctypes.POINTER(ctypes.c_double)
+            m = lib.lxsrc_offline_f64_f64(fi, fo, LXSRC_PROFILE_MAX64, x.ctypes.data_as(dp), n, y.ctypes.data_as(dp), threads)
+            assert m == y.shape[0], m
+            return y
+        run64.f64 = True
+        return run64
     def run(x, fi, fo):
         lib.lxsrc_set_cpu_by_name(cpu.encode())
         x = np.ascontiguousarray(x, dtype=np.float32)
@@ -165,7 +193,9 @@ def tone_test(run, fi, fo):
     amp = [0.2, 0.15, 0.12, 0.1, 0.1, 0.08]
     fr = [r * fp for r in rel]
     n = fi * 4
-    x = tones(n, fi, fr, amp, 1, 1).astype(np.float32)
+    x = tones(n, fi, fr, amp, 1, 1)
+    if not getattr(run, "f64", False):
+        x = x.astype(np.float32)
     y = run(x, fi, fo)
     ref = tones(n * fo // fi, fo, fr, amp, 1, 1)
     skip = fo // 4
@@ -179,7 +209,9 @@ def tone_test(run, fi, fo):
         fa = [fo2 + 0.05 * (fi2 - fo2) + 3, fo2 + 0.5 * (fi2 - fo2), fo2 + 0.95 * (fi2 - fo2)]
         t = np.arange(n) / fi
         s = sum(0.25 * np.sin(2 * np.pi * f * t + i) for i, f in enumerate(fa))
-        xa = np.stack([s, s], axis=1).astype(np.float32)
+        xa = np.stack([s, s], axis=1)
+        if not getattr(run, "f64", False):
+            xa = xa.astype(np.float32)
         ya = run(xa, fi, fo)[skip:-skip].astype(np.float64)
         alias = 10 * np.log10(np.mean(ya ** 2) / (3 * 0.25 ** 2 / 2) + 1e-30)
     return snr, lag, alias
@@ -193,7 +225,8 @@ def bandwidth(run, fi, fo, tol_db=0.1):
     t = np.arange(n) / fi
     rng = np.random.default_rng(5); ph = rng.uniform(0, 2 * np.pi, len(fr))
     s = sum(np.sin(2 * np.pi * f * t + p) for f, p in zip(fr, ph)) * (0.9 / len(fr))
-    y = run(np.stack([s, s], axis=1).astype(np.float32), fi, fo)[:, 0].astype(np.float64)
+    xs = np.stack([s, s], axis=1)
+    y = run(xs if getattr(run, "f64", False) else xs.astype(np.float32), fi, fo)[:, 0].astype(np.float64)
     skip = fo // 2
     to = np.arange(skip, len(y) - skip) / fo
     A = np.concatenate([np.sin(2 * np.pi * np.outer(to, fr)), np.cos(2 * np.pi * np.outer(to, fr))], axis=1)
@@ -230,6 +263,18 @@ def _latency(push, fi, fo, chunk_ms=1):
     return 1000.0 * (w[int(np.argmax(np.abs(o)))] - t0) / fi
 
 def stream_latency_lxsrc(lib, fi, fo, mode):
+    if mode == "max64":
+        s = lib.lxsrc_create_profile(fi, fo, LXSRC_PROFILE_MAX64)
+        dp = ctypes.POINTER(ctypes.c_double)
+        out = np.empty((lib.lxsrc_max_out(s, fi), 2), dtype=np.float64)
+        def push64(blk):
+            b = np.ascontiguousarray(blk, dtype=np.float64)
+            g = lib.lxsrc_push_f64_f64(s, b.ctypes.data_as(dp), len(b), out.ctypes.data_as(dp))
+            return out[:g].copy()
+        try:
+            return _latency(push64, fi, fo)
+        finally:
+            lib.lxsrc_destroy(s)
     c = lx_cfg(fi, fo, mode)
     s = lib.lxsrc_create(fi, fo, ctypes.byref(c))
     fp = ctypes.POINTER(ctypes.c_float)
@@ -264,6 +309,7 @@ def main():
         "LXSRC f32 (default)": lx_resampler(lx32),
         "LXSRC f64 short": lx_resampler(lx64, "short"),
         "LXSRC f64 max": lx_resampler(lx64, "max"),
+        "LXSRC f64 max64": lx_resampler(lx64, "max64"),
         "LXSRC f64 sse2 path": lx_resampler(lx64, cpu="sse2"),
         "LXSRC f32 sse2 path": lx_resampler(lx32, cpu="sse2"),
         "LXSRC f64 generic C": lx_resampler(lx64, cpu="generic"),
@@ -350,6 +396,7 @@ def main():
             try:
                 res.setdefault("latency_ms", {})["LXSRC default %d->%d" % (fi, fo)] = stream_latency_lxsrc(lx64, fi, fo, "default")
                 res["latency_ms"]["LXSRC short %d->%d" % (fi, fo)] = stream_latency_lxsrc(lx64, fi, fo, "short")
+                res["latency_ms"]["LXSRC max64 %d->%d" % (fi, fo)] = stream_latency_lxsrc(lx64, fi, fo, "max64")
                 res["latency_ms"]["soxr HQ %d->%d" % (fi, fo)] = stream_latency_soxr("HQ", fi, fo)
                 res["latency_ms"]["soxr VHQ %d->%d" % (fi, fo)] = stream_latency_soxr("VHQ", fi, fo)
             except Exception as e:  # noqa
