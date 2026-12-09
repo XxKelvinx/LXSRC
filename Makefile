@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# LXSRC 1.3.1 - plain Makefile (GCC or Clang, x86-64 / AArch64 / anything else with the generic path).
+# LXSRC 1.5.0 - plain Makefile (GCC or Clang, x86-64 / AArch64 / anything else with the generic path).
 #
 #   make              library, self test, benchmark, the lxsrc tool, double precision -> build/f64/
 #   make PREC=f32     the same with single-precision transforms (-DLXSRC_F32) -> build/f32/
@@ -13,7 +13,7 @@
 # The default flags keep IEEE semantics: no -ffast-math and -ffp-contract=off. Both are required for the
 # bit-identity guarantee (FMA contraction would change the rounding of a*b+c).
 
-VERSION := 1.3.1
+VERSION := 1.5.0
 
 ifeq ($(origin CC),default)
 CC      := gcc
@@ -34,6 +34,7 @@ UNAME_M := $(shell $(CC) -dumpmachine)
 ifneq (,$(findstring x86_64,$(UNAME_M)))
 FLAGS_SSE2 := -msse2
 FLAGS_AVX2 := -mavx2
+FLAGS_AVX2_FMA := -mavx2 -mfma
 endif
 ifeq (,$(findstring mingw,$(UNAME_M)))
 ifeq (,$(findstring windows,$(UNAME_M)))
@@ -50,9 +51,9 @@ EXE     := .exe
 TOOL_LIBS := -lshell32
 endif
 
-SRC_COMMON := src/lxsrc.c src/lxfft.c src/lx_cpu.c src/lx_math.c src/lx_kern_generic.c src/lx_kern_neon.c
-OBJ := $(patsubst src/%.c,$(BUILD)/%.o,$(SRC_COMMON)) $(BUILD)/lx_kern_sse2.o $(BUILD)/lx_kern_avx2.o
-HDR := include/lxsrc.h src/lxfft.h src/lx_kernels.h src/lx_kernels_simd.h src/lx_simd.h src/lx_variants.h
+SRC_COMMON := src/lxsrc.c src/lx_dd.c src/lxfft.c src/lx_cpu.c src/lx_math.c src/lx_kern_generic.c src/lx_kern_neon.c
+OBJ := $(patsubst src/%.c,$(BUILD)/%.o,$(SRC_COMMON)) $(BUILD)/lx_kern_sse2.o $(BUILD)/lx_kern_avx2.o $(BUILD)/lx_dd_avx2.o
+HDR := include/lxsrc.h src/lxfft.h src/lx_kernels.h src/lx_kernels_simd.h src/lx_simd.h src/lx_variants.h src/lx_dd.h src/lx_dd_stages.h
 # the command-line tool and its file readers (not part of the library)
 TOOL_SRC := tools/lxsrc_tool.c tools/lxio_flac.c tools/lxio_pcm.c
 LXIO_SRC := tools/lxio_flac.c tools/lxio_pcm.c
@@ -70,6 +71,9 @@ $(BUILD)/lx_kern_sse2.o: src/lx_kern_sse2.c $(HDR) | $(BUILD)
 
 $(BUILD)/lx_kern_avx2.o: src/lx_kern_avx2.c $(HDR) | $(BUILD)
 	$(CC) $(CFLAGS_ALL) $(FLAGS_AVX2) -fPIC -c $< -o $@
+
+$(BUILD)/lx_dd_avx2.o: src/lx_dd_avx2.c $(HDR) | $(BUILD)
+	$(CC) $(CFLAGS_ALL) $(FLAGS_AVX2_FMA) -fPIC -c $< -o $@
 
 $(BUILD)/liblxsrc.a: $(OBJ)
 	$(AR) rcs $@ $^

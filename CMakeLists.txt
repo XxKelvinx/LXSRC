@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.16)
-project(lxsrc VERSION 1.3.1 LANGUAGES C)
+project(lxsrc VERSION 1.5.0 LANGUAGES C)
 
 option(LXSRC_F32 "Single-precision transforms (faster, about 135 dB)" OFF)
 option(LXSRC_GENERIC_ONLY "Build only the portable C path (no SIMD variants)" OFF)
@@ -13,8 +13,8 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 set(LXSRC_SOURCES
-  src/lxsrc.c src/lxfft.c src/lx_cpu.c src/lx_math.c
-  src/lx_kern_generic.c src/lx_kern_sse2.c src/lx_kern_avx2.c src/lx_kern_neon.c)
+  src/lxsrc.c src/lx_dd.c src/lxfft.c src/lx_cpu.c src/lx_math.c
+  src/lx_kern_generic.c src/lx_kern_sse2.c src/lx_kern_avx2.c src/lx_kern_neon.c src/lx_dd_avx2.c)
 add_library(lxsrc ${LXSRC_SOURCES})
 target_include_directories(lxsrc PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>
                                  PRIVATE src)
@@ -38,10 +38,11 @@ endif()
 # Per-file instruction sets for the x86-64 variants (the CPU is checked at run time before they are used).
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64)$")
   if(MSVC)
-    set_source_files_properties(src/lx_kern_avx2.c PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_source_files_properties(src/lx_kern_avx2.c src/lx_dd_avx2.c PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
   else()
     set_source_files_properties(src/lx_kern_sse2.c PROPERTIES COMPILE_OPTIONS "-msse2")
     set_source_files_properties(src/lx_kern_avx2.c PROPERTIES COMPILE_OPTIONS "-mavx2")
+    set_source_files_properties(src/lx_dd_avx2.c PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
   endif()
 endif()
 

@@ -104,3 +104,47 @@ double lx_exp(double x)
     if (k < -1022) return e * pow2i(-1022) * pow2i(k + 1022);   /* not reached for x >= -708 */
     return e * pow2i(k);
 }
+
+/* sin(x) and cos(x) for any |x| < 1e6: reduction by pi/2 in two parts (the head has 33 bits, so q * head is exact
+ * for |q| < 2^20), then the octant series. */
+void lx_sincos(double x, double *c, double *s)
+{
+    static const double INV_PIO2 = 6.36619772367581382433e-01;
+    static const double PIO2_HI = 1.57079632673412561417e+00;    /* 0x3FF921FB54400000 */
+    static const double PIO2_LO = 6.07710050650619224932e-11;
+    double qd = x * INV_PIO2;
+    qd = qd >= 0 ? (double)(long long)(qd + 0.5) : -(double)(long long)(0.5 - qd);
+    const double r = (x - qd * PIO2_HI) - qd * PIO2_LO;          /* |r| <= pi/4 (+ an ulp) */
+    double c0, s0;
+    sincos_oct(r < 0 ? -r : r, &c0, &s0);
+    if (r < 0) s0 = -s0;
+    switch ((int)((long long)qd & 3)) {
+        case 0: *c = c0;  *s = s0;  break;
+        case 1: *c = -s0; *s = c0;  break;
+        case 2: *c = -c0; *s = -s0; break;
+        default: *c = s0; *s = -c0; break;
+    }
+}
+
+/* erf(x) for x >= 0 by the series (2 / sqrt(pi)) e^{-x^2} sum 2^n x^{2n+1} / (1 * 3 * ... * (2n+1)): all terms are
+ * positive, so nothing cancels. From x = 6 on erf is 1 in double. */
+static double erf_pos(double x)
+{
+    if (x >= 6.0) return 1.0;
+    const double x2 = x * x;
+    double term = x, sum = x;
+    for (int n = 1; n < 400; n++) {
+        term *= 2.0 * x2 / (double)(2 * n + 1);
+        sum += term;
+        if (term < 1e-19 * sum) break;
+    }
+    const double r = 1.12837916709551257390 * lx_exp(-x2) * sum;
+    return r > 1.0 ? 1.0 : r;
+}
+
+/* Standard normal distribution function, absolute accuracy about 1e-16. */
+double lx_ndtr(double z)
+{
+    static const double SQRT1_2 = 0.70710678118654752440;
+    return z >= 0 ? 0.5 + 0.5 * erf_pos(z * SQRT1_2) : 0.5 - 0.5 * erf_pos(-z * SQRT1_2);
+}

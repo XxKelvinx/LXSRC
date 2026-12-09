@@ -17,6 +17,8 @@
  *      output), its own golden hashes, and the comparison with the left channel of a stereo run that has the same
  *      signal in both channels (not bit-identical by design: the number of differing samples and the largest
  *      difference are reported, the difference must stay at the rounding level); mono accuracy in 5.
+ *   9. profile "fatality" (1.5, double build): checks 7 and 8 again for its double-double transforms, with its own
+ *      golden hashes; the lane variant of the transforms (AVX2) must give the bits of the generic path
  *
  * Exit code 0 = all passed. Options: -v (verbose, print hashes), -q (quick: skip the accuracy part). */
 #include "lxsrc.h"
@@ -531,6 +533,134 @@ static void test_max64(int quick)
     }
 }
 #endif
+/* ------------------------------------------------------------------ 9. profile "fatality" (1.5) */
+#ifndef LXSRC_F32
+static const pair cases_fat[] = {
+    { 44100, 48000, 3 }, { 48000, 44100, 3 }, { 96000, 44100, 3 }, { 44100, 96000, 3 }, { 192000, 48000, 3 }, { 8000, 48000, 3 },
+};
+#define NFAT ((int)(sizeof cases_fat / sizeof cases_fat[0]))
+static const unsigned long long golden_fat[NFAT] = {
+#include "golden_fatality.inc"
+};
+
+static void test_fatality(int quick)
+{
+    const int paths[] = { LXSRC_CPU_GENERIC, LXSRC_CPU_SSE2, LXSRC_CPU_AVX2, LXSRC_CPU_NEON };
+    int golden_ok = 0;
+    for (int ci = 0; ci < NFAT; ci++) {
+        const pair P = cases_fat[ci];
+        const long n = P.fi * 3 + 4321;
+        const long expect = (long)((long long)n * P.fo / P.fi);
+        const size_t cap = 2 * (size_t)expect + 64;
+        double *x = malloc(sizeof(double) * 2 * (size_t)n);
+        double *ref = calloc(cap, sizeof(double)), *y = calloc(cap, sizeof(double));
+        noise_signal_d(x, n, 101u + (unsigned)ci);
+        lxsrc_set_cpu(LXSRC_CPU_GENERIC);
+        long m = lxsrc_offline_f64_f64(P.fi, P.fo, LXSRC_PROFILE_FATALITY, x, n, ref, 1);
+        CHECK(m == expect, "%ld->%ld fatality: offline length %ld, expected %ld", P.fi, P.fo, m, expect);
+        const unsigned long long h0 = fnv(ref, sizeof(double) * 2 * (size_t)expect, 1469598103934665603ULL);
+        for (int pi = 1; pi < 4; pi++) {
+            if (!lxsrc_cpu_supported(paths[pi])) continue;
+            lxsrc_set_cpu(paths[pi]); memset(y, 0, cap * sizeof(double));
+            m = lxsrc_offline_f64_f64(P.fi, P.fo, LXSRC_PROFILE_FATALITY, x, n, y, 1);
+            CHECK(m == expect && !memcmp(ref, y, sizeof(double) * 2 * (size_t)expect),
+                  "%ld->%ld fatality: path %s differs from generic", P.fi, P.fo, lxsrc_cpu_name(paths[pi]));
+        }
+        lxsrc_set_cpu(LXSRC_CPU_AUTO);
+        lxsrc *s = lxsrc_create_profile(P.fi, P.fo, LXSRC_PROFILE_FATALITY);
+        CHECK(s && lxsrc_profile_of(s) == LXSRC_PROFILE_FATALITY, "fatality: lxsrc_create_profile failed");
+        if (s) {
+            memset(y, 0, cap * sizeof(double));
+            m = stream_d(s, push_d2d, flush_d, sizeof(double), x, n, y, 5000, 202u + (unsigned)ci);
+            CHECK(m == expect && !memcmp(ref, y, sizeof(double) * 2 * (size_t)expect), "%ld->%ld fatality: streaming differs (len %ld)", P.fi, P.fo, m);
+            lxsrc_destroy(s);
+            s = lxsrc_create_profile(P.fi, P.fo, LXSRC_PROFILE_FATALITY);
+            memset(y, 0, cap * sizeof(double));
+            m = stream_d(s, push_d2d, flush_d, sizeof(double), x, n, y, 1, 0);          /* single frames */
+            CHECK(m == expect && !memcmp(ref, y, sizeof(double) * 2 * (size_t)expect), "%ld->%ld fatality: single-frame streaming differs", P.fi, P.fo);
+            const long nb = lxsrc_offline_blocks(s, n), cut = nb / 3;
+            memset(y, 0, cap * sizeof(double));
+            CHECK(lxsrc_offline_range_f64_f64(s, x, n, y, cut, nb) == 0 && lxsrc_offline_range_f64_f64(s, x, n, y, 0, cut) == 0
+                  && !memcmp(ref, y, sizeof(double) * 2 * (size_t)expect), "%ld->%ld fatality: range split differs", P.fi, P.fo);
+            lxsrc_destroy(s);
+        }
+        memset(y, 0, cap * sizeof(double));
+        m = lxsrc_offline_f64_f64(P.fi, P.fo, LXSRC_PROFILE_FATALITY, x, n, y, 3);
+        CHECK(m == expect && !memcmp(ref, y, sizeof(double) * 2 * (size_t)expect), "%ld->%ld fatality: 3 threads differ", P.fi, P.fo);
+        if (golden_fat[ci] == h0) golden_ok++;
+        else {
+#ifdef LXSRC_FAST_BUILD
+            printf("note: %ld->%ld fatality: hash %016llx differs from the IEEE reference (fast build)\n", P.fi, P.fo, h0);
+#else
+            fails++; printf("FAIL: %ld->%ld fatality: hash %016llx, reference %016llx\n", P.fi, P.fo, h0, golden_fat[ci]);
+#endif
+        }
+        if (verbose) printf("  0x%016llxULL, /* %ld -> %ld fatality */\n", h0, P.fi, P.fo);
+        free(x); free(ref); free(y);
+    }
+    printf("fatality: %d cases, 64-bit in and out, paths compared:", NFAT);
+    for (int pi = 0; pi < 4; pi++) if (lxsrc_cpu_supported(paths[pi])) printf(" %s", lxsrc_cpu_name(paths[pi]));
+    printf("; streaming (random chunks and single frames), threads and ranges bit-identical; golden hashes %d/%d match\n", golden_ok, NFAT);
+    if (quick) return;
+
+    /* accuracy: the tone test of 5. with 64-bit input and output, compared in double */
+    static const pair acc[] = { { 44100, 48000, 3 }, { 48000, 44100, 3 }, { 96000, 44100, 3 }, { 48000, 96000, 3 }, { 192000, 48000, 3 } };
+    const double min_snr = 180.0;
+    for (int ci = 0; ci < (int)(sizeof acc / sizeof acc[0]); ci++) {
+        const pair P = acc[ci];
+        lxsrc_cfg c; lxsrc_profile_cfg(LXSRC_PROFILE_FATALITY, P.fi, P.fo, &c);
+        const double fp = c.passband_hz;
+        const double rel[6] = { 0.0123, 0.137, 0.3101, 0.4719, 0.8311, 0.9917 };
+        const double amp[6] = { 0.2, 0.15, 0.12, 0.1, 0.1, 0.08 };
+        const long n = P.fi * 4;
+        double *x = malloc(sizeof(double) * 2 * (size_t)n);
+        const long nout = (long)((long long)n * P.fo / P.fi);
+        double *y = malloc(sizeof(double) * 2 * (size_t)nout);
+        for (long i = 0; i < n; i++) {
+            double l = 0, r = 0;
+            for (int t = 0; t < 6; t++) {
+                const double ph = 2 * M_PI * rel[t] * fp * (double)i / P.fi;
+                l += amp[t] * sin(ph + 0.3 * t); r += amp[t] * cos(ph + 0.7 * t);
+            }
+            x[2 * i] = l; x[2 * i + 1] = r;
+        }
+        lxsrc_offline_f64_f64(P.fi, P.fo, LXSRC_PROFILE_FATALITY, x, n, y, 2);
+        double es = 0, ee = 0;
+        const long skip = P.fo;                               /* 1 s: the guard of this profile is 400 ms */
+        for (long i = skip; i < nout - skip; i++) {
+            double l = 0, r = 0;
+            for (int t = 0; t < 6; t++) {
+                const double ph = 2 * M_PI * rel[t] * fp * (double)i / P.fo;
+                l += amp[t] * sin(ph + 0.3 * t); r += amp[t] * cos(ph + 0.7 * t);
+            }
+            es += l * l + r * r;
+            ee += (y[2 * i] - l) * (y[2 * i] - l) + (y[2 * i + 1] - r) * (y[2 * i + 1] - r);
+        }
+        const double snr = 10 * log10(es / (ee + 1e-300));
+        double alias_db = -999;
+        if (P.fo < P.fi) {
+            const double fo2 = 0.5 * P.fo, fi2 = 0.5 * P.fi;
+            const double fa[3] = { fo2 + 0.05 * (fi2 - fo2) + 3, fo2 + 0.5 * (fi2 - fo2), fo2 + 0.95 * (fi2 - fo2) };
+            for (long i = 0; i < n; i++) {
+                double l = 0;
+                for (int t = 0; t < 3; t++) l += 0.25 * sin(2 * M_PI * fa[t] * (double)i / P.fi + t);
+                x[2 * i] = x[2 * i + 1] = l;
+            }
+            lxsrc_offline_f64_f64(P.fi, P.fo, LXSRC_PROFILE_FATALITY, x, n, y, 2);
+            double e = 0; const double ein = 3 * 0.25 * 0.25 / 2;
+            for (long i = skip; i < nout - skip; i++) e += 0.5 * (y[2 * i] * y[2 * i] + y[2 * i + 1] * y[2 * i + 1]);
+            e /= (double)(nout - 2 * skip);
+            alias_db = 10 * log10(e / ein + 1e-300);
+        }
+        printf("accuracy %6ld -> %6ld fatality  : passband SNR %6.1f dB (tones up to %.0f Hz)", P.fi, P.fo, snr, rel[5] * fp);
+        if (P.fo < P.fi) printf(", alias residue %6.1f dB", alias_db);
+        printf("\n");
+        CHECK(snr >= min_snr, "%ld->%ld fatality: SNR %.1f dB below %.0f dB", P.fi, P.fo, snr, min_snr);
+        if (P.fo < P.fi) CHECK(alias_db <= -min_snr, "%ld->%ld fatality: alias residue %.1f dB", P.fi, P.fo, alias_db);
+        free(x); free(y);
+    }
+}
+#endif
 
 /* ------------------------------------------------------------------ 8. mono (1.3) */
 typedef long (*push_v_fn)(lxsrc *, const void *, long, void *);
@@ -795,6 +925,75 @@ static void test_mono_max64(void)
            "stereo L vs. R differ in %ld samples\n", tot_diff, tot, worst, worst_db, tot_lr);
 }
 #endif
+#ifndef LXSRC_F32
+static const pair cases_monofat[] = { { 44100, 48000, 3 }, { 96000, 44100, 3 }, { 8000, 48000, 3 } };
+#define NMONOFAT ((int)(sizeof cases_monofat / sizeof cases_monofat[0]))
+static const unsigned long long golden_monofat[NMONOFAT] = {
+#include "golden_mono_fatality.inc"
+};
+
+static void test_mono_fatality(void)
+{
+    const int paths[] = { LXSRC_CPU_GENERIC, LXSRC_CPU_SSE2, LXSRC_CPU_AVX2, LXSRC_CPU_NEON };
+    int golden_ok = 0; long tot = 0, tot_diff = 0, tot_lr = 0; double worst = 0, worst_db = -999;
+    for (int ci = 0; ci < NMONOFAT; ci++) {
+        const pair P = cases_monofat[ci];
+        const long n = P.fi * 3 + 4321;
+        const long expect = (long)((long long)n * P.fo / P.fi);
+        const size_t cap = (size_t)expect + 64;
+        double *xs = malloc(sizeof(double) * 2 * (size_t)n), *x = malloc(sizeof(double) * (size_t)n);
+        double *ref = calloc(cap, sizeof(double)), *y = calloc(cap, sizeof(double)), *ys = calloc(2 * cap, sizeof(double));
+        noise_signal_d(xs, n, 801u + (unsigned)ci);
+        for (long i = 0; i < n; i++) { x[i] = xs[2 * i]; xs[2 * i + 1] = xs[2 * i]; }
+        lxsrc_set_cpu(LXSRC_CPU_GENERIC);
+        long m = lxsrc_offline_f64_f64_ch(P.fi, P.fo, LXSRC_PROFILE_FATALITY, 1, x, n, ref, 1);
+        CHECK(m == expect, "%ld->%ld fatality mono: offline length %ld", P.fi, P.fo, m);
+        const unsigned long long h0 = fnv(ref, sizeof(double) * (size_t)expect, 1469598103934665603ULL);
+        for (int pi = 1; pi < 4; pi++) {
+            if (!lxsrc_cpu_supported(paths[pi])) continue;
+            lxsrc_set_cpu(paths[pi]); memset(y, 0, cap * sizeof(double));
+            m = lxsrc_offline_f64_f64_ch(P.fi, P.fo, LXSRC_PROFILE_FATALITY, 1, x, n, y, 1);
+            CHECK(m == expect && !memcmp(ref, y, sizeof(double) * (size_t)expect), "%ld->%ld fatality mono: path %s differs", P.fi, P.fo, lxsrc_cpu_name(paths[pi]));
+        }
+        lxsrc_set_cpu(LXSRC_CPU_AUTO);
+        lxsrc *s = lxsrc_create_profile_ch(P.fi, P.fo, LXSRC_PROFILE_FATALITY, 1);
+        CHECK(s && lxsrc_channels(s) == 1 && lxsrc_profile_of(s) == LXSRC_PROFILE_FATALITY, "fatality mono: lxsrc_create_profile_ch failed");
+        if (s) {
+            memset(y, 0, cap * sizeof(double));
+            m = stream_v(s, pv_dd, flush_d, sizeof(double), sizeof(double), x, n, y, 5000, 900u + (unsigned)ci);
+            CHECK(m == expect && !memcmp(ref, y, sizeof(double) * (size_t)expect), "%ld->%ld fatality mono: streaming differs", P.fi, P.fo);
+            lxsrc_destroy(s);
+            s = lxsrc_create_profile_ch(P.fi, P.fo, LXSRC_PROFILE_FATALITY, 1);
+            memset(y, 0, cap * sizeof(double));
+            m = stream_v(s, pv_dd, flush_d, sizeof(double), sizeof(double), x, n, y, 1, 0);
+            CHECK(m == expect && !memcmp(ref, y, sizeof(double) * (size_t)expect), "%ld->%ld fatality mono: single-frame streaming differs", P.fi, P.fo);
+            const long nb = lxsrc_offline_blocks(s, n), cut = nb / 2;
+            memset(y, 0, cap * sizeof(double));
+            CHECK(lxsrc_offline_range_f64_f64(s, x, n, y, cut, nb) == 0 && lxsrc_offline_range_f64_f64(s, x, n, y, 0, cut) == 0
+                  && !memcmp(ref, y, sizeof(double) * (size_t)expect), "%ld->%ld fatality mono: range split differs", P.fi, P.fo);
+            lxsrc_destroy(s);
+        }
+        memset(y, 0, cap * sizeof(double));
+        m = lxsrc_offline_f64_f64_ch(P.fi, P.fo, LXSRC_PROFILE_FATALITY, 1, x, n, y, 3);
+        CHECK(m == expect && !memcmp(ref, y, sizeof(double) * (size_t)expect), "%ld->%ld fatality mono: 3 threads differ", P.fi, P.fo);
+        m = lxsrc_offline_f64_f64(P.fi, P.fo, LXSRC_PROFILE_FATALITY, xs, n, ys, 2);
+        cmpstat st; cmp_mono_left_d(ref, ys, expect, &st);
+        CHECK(m == expect && st.maxabs <= 1e-15, "%ld->%ld fatality mono: differs from the stereo left channel by %.3g", P.fi, P.fo, st.maxabs);
+        tot += st.n; tot_diff += st.diff; tot_lr += st.lr_diff;
+        if (st.maxabs > worst) worst = st.maxabs;
+        if (st.maxrel_db > worst_db) worst_db = st.maxrel_db;
+        if (verbose) printf("  fatality mono vs left %6ld -> %6ld: %ld of %ld samples differ (stereo L != R: %ld), max %.3g, error %.1f dB\n",
+                            P.fi, P.fo, st.diff, st.n, st.lr_diff, st.maxabs, st.maxrel_db);
+        report_golden(golden_monofat[ci], h0, &golden_ok, "fatality mono", P.fi, P.fo, "fatality");
+        if (verbose) printf("  0x%016llxULL, /* %ld -> %ld fatality mono */\n", h0, P.fi, P.fo);
+        free(xs); free(x); free(ref); free(y); free(ys);
+    }
+    printf("fatality mono: %d cases, 64-bit in and out, paths, streaming (random chunks and single frames), threads and "
+           "ranges bit-identical; golden hashes %d/%d match\n", NMONOFAT, golden_ok, NMONOFAT);
+    printf("fatality mono vs. stereo left channel: %ld of %ld samples differ, max %.3g, worst error %.1f dB re signal; "
+           "stereo L vs. R differ in %ld samples\n", tot_diff, tot, worst, worst_db, tot_lr);
+}
+#endif
 
 static void test_api(void)
 {
@@ -835,6 +1034,8 @@ static void test_api(void)
 #ifdef LXSRC_F32
     CHECK(lxsrc_create_profile(48000, 44100, LXSRC_PROFILE_MAX64) == NULL, "max64 profile in a float32 build");
     CHECK(lxsrc_offline_f64_f64(48000, 44100, LXSRC_PROFILE_MAX64, dx, 64, dy, 1) == -1, "max64 offline in a float32 build");
+    CHECK(lxsrc_create_profile(48000, 44100, LXSRC_PROFILE_FATALITY) == NULL, "fatality profile in a float32 build");
+    CHECK(lxsrc_offline_f64_f64(48000, 44100, LXSRC_PROFILE_FATALITY, dx, 64, dy, 1) == -1, "fatality offline in a float32 build");
 #else
     s = lxsrc_create_profile(48000, 44100, LXSRC_PROFILE_MAX64);
     CHECK(s && lxsrc_push_f64_f64(s, dx, 64, dy) == 0 && lxsrc_flush_f64(s, dy) == (long)(64LL * 44100 / 48000),
@@ -884,8 +1085,10 @@ int main(int argc, char **argv)
 #ifndef LXSRC_F32
     test_max64(quick);
     test_mono_max64();
+    test_fatality(quick);
+    test_mono_fatality();
 #else
-    printf("max64: not available in a float32 build (checked: lxsrc_create_profile returns NULL)\n");
+    printf("max64, fatality: not available in a float32 build (checked: lxsrc_create_profile returns NULL)\n");
 #endif
     if (!quick) test_accuracy();
     printf(fails ? "SELFTEST FAILED (%d)\n" : "SELFTEST PASSED\n", fails);

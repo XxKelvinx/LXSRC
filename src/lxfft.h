@@ -75,6 +75,8 @@ int lx_cpu_resolve(int cpu);
 
 /* Deterministic math from basic IEEE operations only (lx_math.c) */
 void   lx_sincos_frac(unsigned long long k, unsigned long long n, double *c, double *s);   /* angle 2 pi k / n */
+void   lx_sincos(double x, double *c, double *s);                                             /* any |x| < 1e6 */
+double lx_ndtr(double z);                                                                    /* normal distribution function */
 double lx_exp(double x);
 
 #endif

@@ -7,7 +7,7 @@ set -e
 OUT=${1:-build/aarch64}
 mkdir -p "$OUT"
 CC=${CC:-aarch64-linux-gnu-gcc}
-SRC="src/lxsrc.c src/lxfft.c src/lx_cpu.c src/lx_math.c src/lx_kern_generic.c src/lx_kern_sse2.c src/lx_kern_avx2.c src/lx_kern_neon.c"
+SRC="src/lxsrc.c src/lx_dd.c src/lx_dd_avx2.c src/lxfft.c src/lx_cpu.c src/lx_math.c src/lx_kern_generic.c src/lx_kern_sse2.c src/lx_kern_avx2.c src/lx_kern_neon.c"
 FLAGS="-O3 -std=c11 -ffp-contract=off -fno-fast-math -Wall -Wextra -Iinclude -Isrc -Itests -static -pthread"
 for prec in f64 f32; do
   D=""; [ "$prec" = f32 ] && D="-DLXSRC_F32"

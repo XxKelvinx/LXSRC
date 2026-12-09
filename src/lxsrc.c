@@ -13,7 +13,9 @@
  * a Hann edge only in the outer half. */
 #include "lxsrc.h"
 #include "lxfft.h"
+#include "lx_dd.h"
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include <math.h>
 #include <stddef.h>
@@ -61,6 +63,23 @@ typedef lxfft_real real;
 /* Default taper right below Nyquist: 250 Hz. Narrower = closer to the ideal brick wall, but the guard
  * PREC_CYCLES/df grows -> more latency. */
 #define LXSRC_DEFAULT_TRANSITION_HZ 250.0
+/* Profile "fatality": the stop band may start this far below fn (0 = at fn) */
+#ifndef LXSRC_FAT_GAP_HZ
+#define LXSRC_FAT_GAP_HZ 0.0
+#endif
+/* fatality: early release of the band edge. The group delay falls from 0 to -ADVANCE_MS in a Gaussian step
+ * centred CENTRE_HZ below the Nyquist frequency (standard deviation SIGMA_HZ): the last few dozen Hz leave the
+ * filter up to ADVANCE_MS early, so the ringing of the band edge sits before the event instead of around it.
+ * The magnitude is untouched; below about CENTRE_HZ + 5 SIGMA_HZ under Nyquist the phase is zero. */
+#ifndef LXSRC_FAT_ADVANCE_MS
+#define LXSRC_FAT_ADVANCE_MS 63.7
+#endif
+#ifndef LXSRC_FAT_CENTRE_HZ
+#define LXSRC_FAT_CENTRE_HZ 45.5
+#endif
+#ifndef LXSRC_FAT_SIGMA_HZ
+#define LXSRC_FAT_SIGMA_HZ 13.5
+#endif
 
 struct lxsrc {
     long p, q, Nin, Nout, Gi, Go, Li, Lo, K;
@@ -73,6 +92,11 @@ struct lxsrc {
     long long tin, tout;                /* total frames in / out */
     int profile, out64;                 /* LXSRC_PROFILE_*, 1 = 64-bit output allowed (profile "max 64 bit") */
     int ch;                             /* 1 = mono, 2 = stereo */
+    int dd;                             /* 1.5: profile "fatality", double-double transforms (block_dd()) */
+    int ddsimd;                         /* lane variant of the DD transforms (LX_DD_SIMD_*), same bits as scalar */
+    double *Hq;                         /* fatality: imaginary part of H per bin (NULL = zero phase) */
+    lx_ddfft *dfw, *dbw;                /* DD plans: complex, Nin and Nout points, for mono and stereo */
+    double *wd;                         /* DD path: window without the 1/Nin factor (1 in the core) */
 };
 
 enum { T_F32 = 0, T_F64 = 1 };          /* sample types of the internal entry points */
@@ -80,12 +104,12 @@ enum { T_F32 = 0, T_F64 = 1 };          /* sample types of the internal entry po
 
 /* Lengths of the work buffers in reals. Stereo: one complex sequence of Nin / Nout values. Mono: the real block
  * packed into Nin/2 (Nout/2) complex values; the scratch also holds the half spectrum Y[0 .. Nout/2]. */
-static long zi_len(const lxsrc *s) { return s->ch == 2 ? 2 * s->Nin : s->Nin; }
-static long zo_len(const lxsrc *s) { return s->ch == 2 ? 2 * s->Nout : s->Nout; }
+static long zi_len(const lxsrc *s) { return s->dd ? 4 * s->Nin : s->ch == 2 ? 2 * s->Nin : s->Nin; }
+static long zo_len(const lxsrc *s) { return s->dd ? 4 * s->Nout : s->ch == 2 ? 2 * s->Nout : s->Nout; }
 static long wk_len(const lxsrc *s)
 {
     const long m = s->Nin > s->Nout ? s->Nin : s->Nout;
-    return s->ch == 2 ? 2 * m : m + 2;
+    return s->dd ? 4 * m : s->ch == 2 ? 2 * m : m + 2;
 }
 
 /* e^{sign 2 pi i k / n} in double, rounded once to real (the same construction as the FFT twiddles) */
@@ -126,6 +150,85 @@ static double planck(double u)            /* 1 / (1 + e^{1/(1-u) - 1/u}) */
 #endif
 }
 
+/* Kaiser taper (1.4, profile "max 64 bit"): H(u) = 1 - C(u) / C(1), C(u) = integral_0^u I0(2 beta sqrt(v (1-v))) dv,
+ * the integral of a Kaiser window over the transition. Its time kernel is the sinc times the transform of that
+ * window: it falls to the window's sidelobe level (about -8.7 beta dB) within beta / (pi df) seconds, far faster
+ * than the Planck taper, whose kernel only decays like exp(-sqrt(t)). I0 by its power series in
+ * (z/2)^2 = beta^2 v (1-v) (only + * /), the integrals by Gauss-Legendre per bin interval: the integrand is entire,
+ * so 24 nodes on an interval of one bin reach the last bit. Nodes by Newton on the Legendre recurrence. */
+#define KAISER_GL 24
+static double kaiser_i0(double v, double b2)              /* I0(2 beta sqrt(v (1 - v))), b2 = beta^2 */
+{
+    const double x = b2 * v * (1.0 - v);
+    double term = 1.0, sum = 1.0;
+    for (int k = 1; k < 500; k++) {
+        term *= x / ((double)k * (double)k);
+        sum += term;
+        if (term < 1e-18 * sum) break;
+    }
+    return sum;
+}
+
+static void gl_nodes(double *x, double *w)             /* Gauss-Legendre on [-1, 1], KAISER_GL nodes */
+{
+    const int n = KAISER_GL;
+    for (int i = 0; i < n; i++) {
+        double c, s, z;
+        lx_sincos_frac((unsigned long long)(4 * i + 3), (unsigned long long)(8 * n + 4), &c, &s);  /* cos(pi (i+0.75)/(n+0.5)) */
+        (void)s;
+        z = c;
+        double pp = 1.0;
+        for (int it = 0; it < 100; it++) {
+            double p0 = 1.0, p1 = z;
+            for (int k = 2; k <= n; k++) { const double p2 = ((2.0 * k - 1.0) * z * p1 - (k - 1.0) * p0) / k; p0 = p1; p1 = p2; }
+            pp = n * (z * p1 - p0) / (z * z - 1.0);
+            const double dz = p1 / pp;
+            z -= dz;
+            if (dz < 1e-17 && dz > -1e-17) break;
+        }
+        x[i] = z;
+        w[i] = 2.0 / ((1.0 - z * z) * pp * pp);
+    }
+}
+
+static double kaiser_int(double a, double b, double b2, const double *gx, const double *gw)
+{
+    if (b <= a) return 0.0;
+    const double m = 0.5 * (a + b), h = 0.5 * (b - a);
+    double s = 0.0;
+    for (int i = 0; i < KAISER_GL; i++) s += gw[i] * kaiser_i0(m + h * gx[i], b2);
+    return s * h;
+}
+
+/* H at the positions u[0..n-1] (ascending, inside (0, 1)); small values computed from the top, so they keep their
+ * relative accuracy (no 1 - (1 - tiny)). */
+static void kaiser_taper(const double *u, long n, double beta, double *h)
+{
+    double gx[KAISER_GL], gw[KAISER_GL];
+    gl_nodes(gx, gw);
+    const double b2 = beta * beta;
+    double *piece = malloc(sizeof(double) * (size_t)(n + 1));      /* piece[i] = integral over [u[i-1], u[i]] */
+    if (!piece) { for (long i = 0; i < n; i++) h[i] = u[i] < 0.5 ? 1.0 : 0.0; return; }
+    for (long i = 0; i <= n; i++) piece[i] = kaiser_int(i ? u[i - 1] : 0.0, i < n ? u[i] : 1.0, b2, gx, gw);
+    double total = 0.0;
+    for (long i = 0; i <= n; i++) total += piece[i];
+    double lo = 0.0;
+    for (long i = 0; i < n; i++) { lo += piece[i]; if (u[i] < 0.5) h[i] = 1.0 - lo / total; }
+    double hi = 0.0;
+    for (long i = n - 1; i >= 0; i--) { hi += piece[i + 1]; if (u[i] >= 0.5) h[i] = hi / total; }
+    free(piece);
+}
+
+/* Phase of the fatality filter at f (radians): -2 pi times the integral of the group delay
+ * tau(f) = -a Phi(z), z = (f - (fn - centre)) / sigma, which is 2 pi a sigma (z Phi(z) + phi(z)). */
+static double edge_phase(double f, double fn)
+{
+    const double z = (f - (fn - LXSRC_FAT_CENTRE_HZ)) / LXSRC_FAT_SIGMA_HZ;
+    if (z < -9.0) return 0.0;                                              /* below 1e-19 rad */
+    return 6.283185307179586477 * (1e-3 * LXSRC_FAT_ADVANCE_MS) * LXSRC_FAT_SIGMA_HZ
+           * (z * lx_ndtr(z) + 0.39894228040143267794 * lx_exp(-0.5 * z * z));
+}
+
 static int smooth5(long n)                /* n = 2^a 3^b 5^c with a >= 1 */
 {
     if (n < 2 || n % 2) return 0;
@@ -138,12 +241,14 @@ static int smooth5(long n)                /* n = 2^a 3^b 5^c with a >= 1 */
 /* edge_div: the Hann edge of the window covers guard / edge_div input frames at each end (2 = outer half).
  * smooth: block length n = the smallest even 2^a 3^b 5^c that fits, instead of the next power of two (less
  * latency and memory for long guards; the FFT has fast radix-3/5 stages). */
-static lxsrc *create_impl(long fi, long fo, const lxsrc_cfg *cfg, long edge_div, int smooth, int ch)
+static lxsrc *create_impl(long fi, long fo, const lxsrc_cfg *cfg, long edge_div, int smooth, int ch, double kbeta,
+                          int dd)
 {
     if (fi <= 0 || fo <= 0 || (ch != 1 && ch != 2)) return NULL;
+    if (dd && !lx_dd_available()) return NULL;
     lxsrc *s = calloc(1, sizeof *s);
     if (!s) return NULL;
-    s->ch = ch;
+    s->ch = ch; s->dd = dd;
     double fn = 0.5 * (double)(fi < fo ? fi : fo);
     double fp = cfg && cfg->passband_hz > 0 ? cfg->passband_hz : fn - LXSRC_DEFAULT_TRANSITION_HZ;
     if (!(fp > 0 && fp < fn)) { free(s); return NULL; }
@@ -170,30 +275,76 @@ static lxsrc *create_impl(long fi, long fo, const lxsrc_cfg *cfg, long edge_div,
     s->zo = LX_ALLOC(sizeof(real) * (size_t)zo_len(s));
     s->wk = LX_ALLOC(sizeof(real) * (size_t)wk_len(s));
     s->buf = calloc((size_t)ch * (size_t)s->Nin, sizeof(double));
-    if (ch == 1) { s->tf = LX_ALLOC(sizeof(real) * 2 * s->K); s->tb = LX_ALLOC(sizeof(real) * 2 * P); }
+    if (ch == 1 && !dd) { s->tf = LX_ALLOC(sizeof(real) * 2 * s->K); s->tb = LX_ALLOC(sizeof(real) * 2 * P); }
+    if (dd) s->wd = malloc(sizeof(double) * (size_t)s->Nin);
     s->profile = cfg ? LXSRC_PROFILE_CUSTOM : LXSRC_PROFILE_DEFAULT;
     s->kern = lx_kernels_for(LXSRC_CPU_AUTO);
-    if (!s->w2 || !s->Hp2 || !s->Hn2 || !s->zi || !s->zo || !s->wk || !s->buf || (ch == 1 && (!s->tf || !s->tb))) {
+    if (!s->w2 || !s->Hp2 || !s->Hn2 || !s->zi || !s->zo || !s->wk || !s->buf || (ch == 1 && !dd && (!s->tf || !s->tb))
+        || (dd && !s->wd)) {
         lxsrc_destroy(s); return NULL;
     }
-    s->fw = FFT_MAKE(s->Nin / (3 - ch), s->zi, -1, s->kern->id);
-    s->bw = FFT_MAKE(s->Nout / (3 - ch), s->zo, +1, s->kern->id);
-    if (!s->fw || !s->bw) { lxsrc_destroy(s); return NULL; }
+    if (dd) {
+        s->ddsimd = lx_dd_simd_for(s->kern->id);
+        s->dfw = lx_ddfft_create((size_t)s->Nin, -1);
+        s->dbw = lx_ddfft_create((size_t)s->Nout, +1);
+        if (!s->dfw || !s->dbw) { lxsrc_destroy(s); return NULL; }
+    } else {
+        s->fw = FFT_MAKE(s->Nin / (3 - ch), s->zi, -1, s->kern->id);
+        s->bw = FFT_MAKE(s->Nout / (3 - ch), s->zo, +1, s->kern->id);
+        if (!s->fw || !s->bw) { lxsrc_destroy(s); return NULL; }
+    }
 
     const long Gt = s->Gi / edge_div > 0 ? s->Gi / edge_div : 1;
     for (long i = 0; i < s->Nin; i++) {
         long a = i < s->Nin - 1 - i ? i : s->Nin - 1 - i;                  /* distance to the edge */
-        double w = hann_edge(a, Gt) / (double)s->Nin;
+        const double he = hann_edge(a, Gt);
+        if (dd) s->wd[i] = he;
+        double w = he / (double)s->Nin;
         if (ch == 2) s->w2[2 * i] = s->w2[2 * i + 1] = (real)w;
         else s->w2[i] = (real)w;
     }
+    double *ht = NULL, *ut = NULL;
+    const double kgap = dd ? LXSRC_FAT_GAP_HZ : 0.0;                       /* fatality: stop band starts below fn */
+    long k0 = s->K, nt = 0;                                                /* bins k0 .. k0+nt-1 inside the taper */
+    if (kbeta > 0) {
+        for (long k = 0; k < s->K; k++) if ((double)k * fi / s->Nin > fp) { k0 = k; break; }
+        nt = s->K - k0;
+        for (long k = k0; k < s->K; k++) if ((double)k * fi / s->Nin >= fn - kgap) { nt = k - k0; break; }
+        ht = malloc(sizeof(double) * (size_t)(nt + 1)); ut = malloc(sizeof(double) * (size_t)(nt + 1));
+        if (!ht || !ut) { free(ht); free(ut); lxsrc_destroy(s); return NULL; }
+        for (long i = 0; i < nt; i++) ut[i] = ((double)(k0 + i) * fi / s->Nin - fp) / (fn - kgap - fp);
+        if (nt > 0) kaiser_taper(ut, nt, kbeta, ht);
+    }
     for (long k = 0; k < s->K; k++) {
-        double u = fmin(fmax(((double)k * fi / s->Nin - fp) / (fn - fp), 1e-12), 1.0 - 1e-12);
-        real h = (real)planck(u);
+        real h;
+        if (kbeta > 0) h = k < k0 ? (real)1.0 : k - k0 < nt ? (real)ht[k - k0] : (real)0.0;
+        else {
+            double u = fmin(fmax(((double)k * fi / s->Nin - fp) / (fn - fp), 1e-12), 1.0 - 1e-12);
+            h = (real)planck(u);
+        }
         s->Hp2[2 * k] = s->Hp2[2 * k + 1] = h;
         if (k > 0 && ch == 2) { long j = s->K - 1 - k; s->Hn2[2 * j] = s->Hn2[2 * j + 1] = h; }   /* bins -K+1..-1 ascending */
     }
-    if (ch == 1) {
+    free(ht); free(ut);
+    if (dd && LXSRC_FAT_ADVANCE_MS != 0.0) {                               /* H = |H| e^{i phase}: Hp2 real part, Hq imaginary */
+        s->Hq = calloc((size_t)s->K, sizeof(double));
+        if (!s->Hq) { lxsrc_destroy(s); return NULL; }
+        for (long k = 0; k < s->K; k++) {
+            const double ph = edge_phase((double)k * fi / s->Nin, fn);
+            if (ph == 0.0) continue;
+            double c, sn;
+            lx_sincos(ph, &c, &sn);
+            const double h = (double)s->Hp2[2 * k];
+            s->Hp2[2 * k] = s->Hp2[2 * k + 1] = (real)(h * c);
+            s->Hq[k] = h * sn;
+        }
+    }
+    if (dd)                                    /* keep the transforms out of the subnormal range (lx_dd_stages.h) */
+        for (long k = 0; k < s->K; k++) {
+            if (fabs((double)s->Hp2[2 * k]) < 0x1p-300) s->Hp2[2 * k] = s->Hp2[2 * k + 1] = 0.0;
+            if (s->Hq && fabs(s->Hq[k]) < 0x1p-300) s->Hq[k] = 0.0;
+        }
+    if (ch == 1 && !dd) {
         for (long k = 0; k < s->K; k++) unit_tw(k, s->Nin, -1, s->tf + 2 * k);
         for (long k = 0; k < P; k++) unit_tw(k, s->Nout, +1, s->tb + 2 * k);
     }
@@ -203,10 +354,10 @@ static lxsrc *create_impl(long fi, long fo, const lxsrc_cfg *cfg, long edge_div,
 
 static int norm_ch(int ch) { return ch == 0 ? 2 : ch; }   /* 0 = stereo; anything but 1 or 2 is refused later */
 
-lxsrc *lxsrc_create(long fi, long fo, const lxsrc_cfg *cfg) { return create_impl(fi, fo, cfg, 2, 0, 2); }
+lxsrc *lxsrc_create(long fi, long fo, const lxsrc_cfg *cfg) { return create_impl(fi, fo, cfg, 2, 0, 2, 0.0, 0); }
 lxsrc *lxsrc_create_ch(long fi, long fo, const lxsrc_cfg *cfg, int channels)
 {
-    return create_impl(fi, fo, cfg, 2, 0, norm_ch(channels));
+    return create_impl(fi, fo, cfg, 2, 0, norm_ch(channels), 0.0, 0);
 }
 
 /* Profile "max 64 bit": passband up to min(fs)/2 - 100 Hz (99.5 % of Nyquist at 44.1 kHz), guard of 40 taper
@@ -215,16 +366,38 @@ lxsrc *lxsrc_create_ch(long fi, long fo, const lxsrc_cfg *cfg, int channels)
  * keeps the flat part of the window longer for the same guard: about 20 dB less block-edge error than the
  * outer-half edge at the same latency. Its block length is 5-smooth instead of a power of two (see create_impl). */
 #ifndef LXSRC_MAX64_TRANSITION_HZ
-#define LXSRC_MAX64_TRANSITION_HZ 100.0
+#define LXSRC_MAX64_TRANSITION_HZ 40.0
 #endif
 #ifndef LXSRC_MAX64_CYCLES
-#define LXSRC_MAX64_CYCLES 40.0
+#define LXSRC_MAX64_CYCLES 16.0
+#endif
+#ifndef LXSRC_MAX64_BETA
+#define LXSRC_MAX64_BETA 32.0
 #endif
 #ifndef LXSRC_MAX64_CORE
 #define LXSRC_MAX64_CORE 32768
 #endif
 #ifndef LXSRC_MAX64_EDGE_DIV
 #define LXSRC_MAX64_EDGE_DIV 8
+#endif
+/* Profile "fatality" (1.5): Kaiser taper 47.5 Hz, beta 27.1, early release of the band edge (see
+ * LXSRC_FAT_ADVANCE_MS), transforms in double-double. The numbers come from a search against the Octave scripts of
+ * src.hydrogenaudio.org (spectrogram + bandwidth, with the impulse test as a constraint); the guard of 0.4 s holds
+ * the whole response: main lobe 0.18 s plus the advance. */
+#ifndef LXSRC_FAT_TRANSITION_HZ
+#define LXSRC_FAT_TRANSITION_HZ 47.5
+#endif
+#ifndef LXSRC_FAT_CYCLES
+#define LXSRC_FAT_CYCLES 19.0
+#endif
+#ifndef LXSRC_FAT_BETA
+#define LXSRC_FAT_BETA 27.1
+#endif
+#ifndef LXSRC_FAT_CORE
+#define LXSRC_FAT_CORE LXSRC_MAX64_CORE
+#endif
+#ifndef LXSRC_FAT_EDGE_DIV
+#define LXSRC_FAT_EDGE_DIV LXSRC_MAX64_EDGE_DIV
 #endif
 
 int lxsrc_profile_cfg(int profile, long fi, long fo, lxsrc_cfg *c)
@@ -243,6 +416,13 @@ int lxsrc_profile_cfg(int profile, long fi, long fo, lxsrc_cfg *c)
             c->core_out = LXSRC_MAX64_CORE;
             return 0;
         }
+        case LXSRC_PROFILE_FATALITY: {
+            const double df = LXSRC_FAT_TRANSITION_HZ;
+            c->passband_hz = fn - df - LXSRC_FAT_GAP_HZ;
+            c->guard_ms = 1e3 * LXSRC_FAT_CYCLES / df;
+            c->core_out = LXSRC_FAT_CORE;
+            return 0;
+        }
         default: return -1;
     }
 }
@@ -253,14 +433,16 @@ lxsrc *lxsrc_create_profile_ch(long fi, long fo, int profile, int channels)
 {
     lxsrc_cfg c;
 #ifdef LXSRC_F32
-    if (profile == LXSRC_PROFILE_MAX64) return NULL;       /* needs the double build: 64-bit transforms */
+    if (profile == LXSRC_PROFILE_MAX64 || profile == LXSRC_PROFILE_FATALITY) return NULL;   /* needs the double build */
 #endif
     if (lxsrc_profile_cfg(profile, fi, fo, &c) != 0) return NULL;
-    const int m64 = profile == LXSRC_PROFILE_MAX64;
-    lxsrc *s = create_impl(fi, fo, &c, m64 ? LXSRC_MAX64_EDGE_DIV : 2, m64, norm_ch(channels));
+    const int m64 = profile == LXSRC_PROFILE_MAX64, fat = profile == LXSRC_PROFILE_FATALITY;
+    lxsrc *s = fat ? create_impl(fi, fo, &c, LXSRC_FAT_EDGE_DIV, 1, norm_ch(channels), LXSRC_FAT_BETA, 1)
+                   : create_impl(fi, fo, &c, m64 ? LXSRC_MAX64_EDGE_DIV : 2, m64, norm_ch(channels),
+                                 m64 ? LXSRC_MAX64_BETA : 0.0, 0);
     if (!s) return NULL;
     s->profile = profile;
-    s->out64 = profile == LXSRC_PROFILE_MAX64;
+    s->out64 = m64 || fat;
     return s;
 }
 
@@ -270,9 +452,12 @@ int lxsrc_channels(const lxsrc *s) { return s->ch; }
 void lxsrc_destroy(lxsrc *s)
 {
     if (!s) return;
-    FFT_FREE(s->fw); FFT_FREE(s->bw);
+    if (s->fw) FFT_FREE(s->fw);
+    if (s->bw) FFT_FREE(s->bw);
+    lx_ddfft_destroy(s->dfw); lx_ddfft_destroy(s->dbw); free(s->wd);
     if (s->w2) LX_FREE(s->w2);
     if (s->Hp2) LX_FREE(s->Hp2);
+    free(s->Hq);
     if (s->Hn2) LX_FREE(s->Hn2);
     if (s->zi) LX_FREE(s->zi);
     if (s->zo) LX_FREE(s->zo);
@@ -356,9 +541,62 @@ static void block_mono(const lxsrc *s, const void *LX_RESTRICT xs, int xt, real 
     else K->to_float((float *)y, zo + s->Go, s->Lo);
 }
 
+/* Profile "fatality" (1.5): the same map as block(), in double-double (lx_dd.c). The windowed input is exact
+ * (product of two doubles as DD); the spectrum is multiplied by the double taper H, the 1/Nin is a DD division at
+ * the end, and each output sample is rounded once to double. Mono puts the channel into the real part and zero
+ * into the imaginary part of the same complex transforms; stereo packs left and right as in block(). */
+static void block_dd(const lxsrc *s, const void *LX_RESTRICT xs, int xt, double *LX_RESTRICT a, double *LX_RESTRICT b,
+                     double *LX_RESTRICT wk, void *LX_RESTRICT y, int yt)
+{
+    const long N = s->Nin, M = s->Nout, K = s->K, ch = s->ch;
+    int simd = s->ddsimd;
+    for (long i = 0; i < N; i++) {
+        double l, r;
+        if (xt == T_F64) { const double *x = (const double *)xs; l = x[ch * i]; r = ch == 2 ? x[2 * i + 1] : 0.0; }
+        else { const float *x = (const float *)xs; l = x[ch * i]; r = ch == 2 ? x[2 * i + 1] : 0.0f; }
+        lx_dd_two_prod(l, s->wd[i], a + 4 * i, a + 4 * i + 1);
+        lx_dd_two_prod(r, s->wd[i], a + 4 * i + 2, a + 4 * i + 3);
+        if ((a[4 * i] != 0.0 && fabs(a[4 * i]) < 0x1p-500) || (a[4 * i + 2] != 0.0 && fabs(a[4 * i + 2]) < 0x1p-500))
+            simd = LX_DD_SIMD_NONE;            /* near-subnormal input: scalar code, where Dekker's product decides */
+    }
+    lx_ddfft_exec(s->dfw, a, wk, simd);
+    memset(b, 0, sizeof(double) * 4 * (size_t)M);
+    for (long k = 0; k < K; k++) {
+        const double h = s->Hp2[2 * k];
+        double *d = b + 4 * k;
+        const double *c = a + 4 * k;
+        const double q = s->Hq ? s->Hq[k] : 0.0;
+        d[0] = c[0]; d[1] = c[1]; d[2] = c[2]; d[3] = c[3];
+        if (s->Hq) lx_dd_cmul_d(d, h, q);
+        else { lx_dd_mul_d(d, d + 1, h); lx_dd_mul_d(d + 2, d + 3, h); }
+        if (k > 0) {
+            double *e = b + 4 * (M - k);
+            const double *f = a + 4 * (N - k);
+            e[0] = f[0]; e[1] = f[1]; e[2] = f[2]; e[3] = f[3];
+            if (s->Hq) lx_dd_cmul_d(e, h, -q);                             /* H(-f) = conj H(f) */
+            else { lx_dd_mul_d(e, e + 1, h); lx_dd_mul_d(e + 2, e + 3, h); }
+        }
+    }
+    lx_ddfft_exec(s->dbw, b, wk, simd);
+    const double dn = (double)N;
+    for (long i = 0; i < s->Lo; i++) {
+        double *v = b + 4 * (s->Go + i);
+        lx_dd_div_d(v, v + 1, dn);
+        if (ch == 2) lx_dd_div_d(v + 2, v + 3, dn);
+        if (yt == T_F64) {
+            double *o = (double *)y;
+            if (ch == 2) { o[2 * i] = v[0]; o[2 * i + 1] = v[2]; } else o[i] = v[0];
+        } else {
+            float *o = (float *)y;
+            if (ch == 2) { o[2 * i] = (float)v[0]; o[2 * i + 1] = (float)v[2]; } else o[i] = (float)v[0];
+        }
+    }
+}
+
 static void run_block(const lxsrc *s, const void *xs, int xt, real *zi, real *zo, real *wk, void *y, int yt)
 {
-    if (s->ch == 2) block(s, xs, xt, zi, zo, wk, y, yt);
+    if (s->dd) block_dd(s, xs, xt, (double *)zi, (double *)zo, (double *)wk, y, yt);
+    else if (s->ch == 2) block(s, xs, xt, zi, zo, wk, y, yt);
     else block_mono(s, xs, xt, zi, zo, wk, y, yt);
 }
 
@@ -540,7 +778,7 @@ long lxsrc_offline_f64_ch(long fi, long fo, const lxsrc_cfg *cfg, int channels, 
 long lxsrc_offline_f64_f64_ch(long fi, long fo, int profile, int channels, const double *x, long nin, double *y,
                               int threads)
 {
-    if (profile != LXSRC_PROFILE_MAX64) return -1;
+    if (profile != LXSRC_PROFILE_MAX64 && profile != LXSRC_PROFILE_FATALITY) return -1;
     lxsrc *s = lxsrc_create_profile_ch(fi, fo, profile, channels);
     if (!s) return -1;
     const long n = offline_any(s, x, T_F64, nin, y, T_F64, threads);

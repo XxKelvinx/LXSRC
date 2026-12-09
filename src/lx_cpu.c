@@ -52,6 +52,19 @@ static int x86_avx2(void)            /* AVX2 present and the OS saves YMM state 
 }
 #endif
 
+/* FMA3 next to AVX2, for the double-double transforms of the profile "fatality" (lx_dd.c) */
+int lx_cpu_avx2_fma(void)
+{
+#if defined(LX_X86)
+    unsigned r[4];
+    if (!x86_avx2()) return 0;
+    cpuid(1, 0, r);
+    return (r[2] & (1u << 12)) != 0;
+#else
+    return 0;
+#endif
+}
+
 int lxsrc_cpu_supported(int path)
 {
     switch (path) {
@@ -140,7 +153,7 @@ const lx_kernels *lx_kernels_for(int cpu)
 
 const char *lxsrc_build_info(void)
 {
-    return "LXSRC 1.3.1, "
+    return "LXSRC 1.5.0, "
 #ifdef LXSRC_F32
         "float32 transforms"
 #else

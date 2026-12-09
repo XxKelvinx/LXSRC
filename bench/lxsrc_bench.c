@@ -4,10 +4,10 @@
  *   lxsrc_bench [options] fs_in fs_out
  *     -i FILE     raw float32 input at fs_in, stereo interleaved or mono with -n 1 (default: synthetic signal)
  *     -s SEC      length of the synthetic signal in seconds (default 60)
- *     -o FILE     write the offline output as raw stereo float32, float64 with -m max64 (default: nothing)
+ *     -o FILE     write the offline output as raw stereo float32, float64 with -m max64/fatality (default: nothing)
  *     -t N        threads for the multi-thread run (default 2)
  *     -r N        repetitions, the best time counts (default 5)
- *     -m MODE     default | short | max | max64 (64-bit in and out: the input is widened to double first,
+ *     -m MODE     default | short | max | max64 | fatality (the last two 64-bit in and out: the input is widened to double first,
  *                 the time counts the double-in/double-out call only)
  *     -c PATH     force a CPU path: generic | sse2 | avx2 | neon
  *     -n CH       channels: 2 (default) or 1 (mono: the left channel of the synthetic signal)
@@ -70,7 +70,7 @@ int main(int argc, char **argv)
         else if (o == 'c') cpu = v; else if (o == 'n') ch = atoi(v);
         ai += 2;
     }
-    if (argc - ai < 2) { fprintf(stderr, "usage: lxsrc_bench [-i in.f32] [-s sec] [-o out.f32] [-t threads] [-r reps] [-m default|short|max|max64] [-c cpu] [-n 1|2] [-q] fs_in fs_out\n"); return 2; }
+    if (argc - ai < 2) { fprintf(stderr, "usage: lxsrc_bench [-i in.f32] [-s sec] [-o out.f32] [-t threads] [-r reps] [-m default|short|max|max64|fatality] [-c cpu] [-n 1|2] [-q] fs_in fs_out\n"); return 2; }
     if (ch != 1 && ch != 2) { fprintf(stderr, "-n: 1 or 2 channels\n"); return 2; }
     long fi = atol(argv[ai]), fo = atol(argv[ai + 1]);
     lxsrc_cfg c; memset(&c, 0, sizeof c);
@@ -95,20 +95,21 @@ int main(int argc, char **argv)
     const char *chname = ch == 1 ? "mono" : "stereo";
     long cap = (long)((long long)n * fo / fi) + 4 * 1048576;
 #ifdef LXSRC_HAVE_F64_API
-    if (!strcmp(mode, "max64")) {                                  /* 64-bit in and out */
+    if (!strcmp(mode, "max64") || !strcmp(mode, "fatality")) {     /* 64-bit in and out */
+        const int prof = !strcmp(mode, "fatality") ? LXSRC_PROFILE_FATALITY : LXSRC_PROFILE_MAX64;
         double *xd = malloc(sizeof(double) * (size_t)ch * (size_t)n);
         for (long i = 0; i < ch * n; i++) xd[i] = x[i];
         double *d1 = calloc(2 * (size_t)cap, 8), *d2 = calloc(2 * (size_t)cap, 8), *d3 = calloc(2 * (size_t)cap, 8);
         double b1 = 1e30, b2 = 1e30, b3 = 1e30; long m = 0, got = 0, lat = 0;
         for (int r = 0; r < reps; r++) {
-            double t0 = now(); m = lxsrc_offline_f64_f64_ch(fi, fo, LXSRC_PROFILE_MAX64, ch, xd, n, d1, 1); double t1 = now();
-            lxsrc_offline_f64_f64_ch(fi, fo, LXSRC_PROFILE_MAX64, ch, xd, n, d2, threads); double t2 = now();
+            double t0 = now(); m = lxsrc_offline_f64_f64_ch(fi, fo, prof, ch, xd, n, d1, 1); double t1 = now();
+            lxsrc_offline_f64_f64_ch(fi, fo, prof, ch, xd, n, d2, threads); double t2 = now();
             if (m < 0) { fprintf(stderr, "max64 profile not available in this build\n"); return 3; }
             if (t1 - t0 < b1) b1 = t1 - t0;
             if (t2 - t1 < b2) b2 = t2 - t1;
         }
         for (int r = 0; r < (reps < 3 ? reps : 3); r++) {
-            lxsrc *s = lxsrc_create_profile_ch(fi, fo, LXSRC_PROFILE_MAX64, ch);
+            lxsrc *s = lxsrc_create_profile_ch(fi, fo, prof, ch);
             double *tmp = malloc(sizeof(double) * 2 * (size_t)lxsrc_max_out(s, 4800));
             long i = 0; unsigned int rr = 1; got = 0;
             double t3 = now();

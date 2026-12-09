@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /* lxsrc - command-line sample rate converter on top of liblxsrc.
  *
- *   lxsrc IN -o OUT.wav -r RATE [-p default|short|max|max64] [-b 16|24|32|f32|f64] [--no-dither] [-t N] [-q]
+ *   lxsrc IN -o OUT.wav -r RATE [-p default|short|max|max64|fatality] [-b 16|24|32|f32|f64] [--no-dither] [--no-extend]
+ *         [-t N] [-q]
  *   lxsrc IN --decode -o OUT.f64        (the decoded input as raw float64, for checking the readers)
  *
  * IN is a FLAC, WAV (RIFF, RF64/BW64, integer or float, also WAVE_FORMAT_EXTENSIBLE) or AIFF/AIFF-C file, or "-"
@@ -39,10 +40,11 @@ static void usage(FILE *f)
         "  IN               FLAC, WAV (also RF64/BW64, float, EXTENSIBLE) or AIFF/AIFF-C; - = stdin\n"
         "  -o, --output     output WAV file; - = stdout (RF64 above 4 GiB)\n"
         "  -r, --rate       output sample rate in Hz (the input rate: samples are copied unchanged)\n"
-        "  -p, --profile    default | short | max | max64 (\"max 64 bit\")      [default]\n"
-        "  -b, --bits       f32 | f64 | 16 | 24 | 32   [f32; f64 with max64]\n"
-        "                   f64 needs the profile max64; integers are clipped, 16 bit gets TPDF dither\n"
+        "  -p, --profile    default | short | max | max64 (\"max 64 bit\") | fatality   [default]\n"
+        "  -b, --bits       f32 | f64 | 16 | 24 | 32   [f32; f64 with max64 and fatality]\n"
+        "                   f64 needs max64 or fatality; integers are clipped, 16 bit gets TPDF dither\n"
         "      --no-dither  16 bit without dither\n"
+        "      --no-extend  no edge extrapolation: the file counts as silent outside its ends\n"
         "  -t, --threads    threads for the conversion [number of logical CPUs - 1]\n"
         "  -q, --quiet      no report on stderr\n"
         "      --decode     write the decoded input as raw little-endian float64 (no conversion)\n"
@@ -206,18 +208,96 @@ static int parse_profile(const char *s)
     if (!strcmp(s, "short")) return LXSRC_PROFILE_SHORT;
     if (!strcmp(s, "max")) return LXSRC_PROFILE_MAX;
     if (!strcmp(s, "max64") || !strcmp(s, "max-64") || !strcmp(s, "max_64")) return LXSRC_PROFILE_MAX64;
+    if (!strcmp(s, "fatality")) return LXSRC_PROFILE_FATALITY;
     return -99;
 }
+/* the two profiles with 64-bit transforms and 64-bit output */
+static int is64(int p) { return p == LXSRC_PROFILE_MAX64 || p == LXSRC_PROFILE_FATALITY; }
 static const char *profile_name(int p)
 {
-    return p == LXSRC_PROFILE_SHORT ? "short" : p == LXSRC_PROFILE_MAX ? "max" : p == LXSRC_PROFILE_MAX64 ? "max 64 bit" : "default";
+    return p == LXSRC_PROFILE_SHORT ? "short" : p == LXSRC_PROFILE_MAX ? "max" : p == LXSRC_PROFILE_MAX64 ? "max 64 bit"
+         : p == LXSRC_PROFILE_FATALITY ? "fatality" : "default";
+}
+
+/* ------------------------------------------------------------------ edge extrapolation (1.4)
+ * A file usually does not start or end in silence (a track cut from a gapless album, a test file split in two).
+ * Converted on its own, the filter would see a hard step to zero at each end and ring there, and the two
+ * converted halves of one signal would no longer join cleanly. So each end is continued by linear prediction
+ * (Burg's method, order 32, fitted on up to 16384 frames next to that end) over the guard of the resampler and
+ * faded out with a raised cosine over its outer half; only the frames of the file itself are written. Burg's
+ * reflection coefficients stay below 1 in magnitude, so the prediction cannot grow. An end that is digital silence
+ * is continued with silence, as before. --no-extend switches this off. */
+#define EXT_ORDER 32
+#define EXT_FIT 16384
+
+static void burg(const double *x, long n, int m, double *a, double *f, double *b)   /* a[0..m], a[0] = 1 */
+{
+    for (int i = 0; i <= m; i++) a[i] = i == 0;
+    for (long i = 0; i < n; i++) f[i] = b[i] = x[i];
+    for (int k = 0; k < m; k++) {
+        double num = 0.0, den = 0.0;
+        for (long i = k + 1; i < n; i++) { num += f[i] * b[i - 1]; den += f[i] * f[i] + b[i - 1] * b[i - 1]; }
+        if (!(den > 0.0)) break;
+        const double mu = -2.0 * num / den;
+        for (int i = 0; i <= (k + 1) / 2; i++) {
+            const double lo = a[i], hi = a[k + 1 - i];
+            a[i] = lo + mu * hi;
+            if (i != k + 1 - i) a[k + 1 - i] = hi + mu * lo;
+        }
+        for (long i = n - 1; i >= k + 1; i--) { const double t = f[i]; f[i] = t + mu * b[i - 1]; b[i] = b[i - 1] + mu * t; }
+    }
+}
+
+/* continue the sequence h[0..n-1] (oldest first) by e[0..P-1]; work holds 2n doubles */
+static void predict(const double *h, long n, long P, double *e, double *work)
+{
+    long fit = n < EXT_FIT ? n : EXT_FIT;
+    int m = EXT_ORDER;
+    if (fit < 4 * m) m = (int)(fit / 4);
+    int silent = 1;
+    for (long i = n - fit; i < n; i++) if (h[i] != 0.0) { silent = 0; break; }
+    if (silent || m < 1) { memset(e, 0, sizeof(double) * (size_t)P); return; }
+    double a[EXT_ORDER + 1];
+    burg(h + n - fit, fit, m, a, work, work + fit);
+    for (long t = 0; t < P; t++) {
+        double s = 0.0;
+        for (int k = 1; k <= m; k++) { const long j = t - k; s -= a[k] * (j >= 0 ? e[j] : h[n + j]); }
+        e[t] = s;
+    }
+    const long half = P / 2;
+    for (long t = half; t < P; t++) {                         /* raised-cosine fade over the outer half */
+        const double r = (double)(t - half + 1) / (double)(P - half + 1);
+        e[t] *= 0.5 + 0.5 * cos(3.14159265358979323846 * r);
+    }
+}
+
+/* x (n frames, ch channels) -> xe with P extrapolated frames before and after; NULL if out of memory */
+static double *extend_edges(const double *x, long n, int ch, long P)
+{
+    const long ne = n + 2 * P;
+    double *xe = malloc(sizeof(double) * (size_t)ch * (size_t)ne);
+    const long fit = n < EXT_FIT ? n : EXT_FIT;
+    double *h = malloc(sizeof(double) * (size_t)(fit > 0 ? fit : 1)), *e = malloc(sizeof(double) * (size_t)(P > 0 ? P : 1));
+    double *work = malloc(sizeof(double) * 2 * (size_t)(fit > 0 ? fit : 1));
+    if (!xe || !h || !e || !work) { free(xe); free(h); free(e); free(work); return NULL; }
+    memcpy(xe + (size_t)ch * P, x, sizeof(double) * (size_t)ch * (size_t)n);
+    for (int c = 0; c < ch; c++) {
+        for (long i = 0; i < fit; i++) h[i] = x[(size_t)(n - fit + i) * ch + c];       /* tail, forward */
+        predict(h, fit, P, e, work);
+        for (long t = 0; t < P; t++) xe[(size_t)(P + n + t) * ch + c] = e[t];
+        for (long i = 0; i < fit; i++) h[i] = x[(size_t)(fit - 1 - i) * ch + c];      /* head, reversed */
+        predict(h, fit, P, e, work);
+        for (long t = 0; t < P; t++) xe[(size_t)(P - 1 - t) * ch + c] = e[t];
+    }
+    free(h); free(e); free(work);
+    return xe;
 }
 
 static int run(int argc, char **argv)
 {
     const char *in = NULL, *out = NULL, *bits_s = NULL;
     long rate = 0;
-    int profile = LXSRC_PROFILE_DEFAULT, dither = 1, threads = 0, quiet = 0, decode = 0;
+    int profile = LXSRC_PROFILE_DEFAULT, dither = 1, threads = 0, quiet = 0, decode = 0, extend = 1;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         const int more = i + 1 < argc;
@@ -230,6 +310,7 @@ static int run(int argc, char **argv)
         else if (OPT("-b", "--bits") && more) bits_s = argv[++i];
         else if (OPT("-t", "--threads") && more) { threads = atoi(argv[++i]); if (threads < 1) { fprintf(stderr, TOOL_NAME ": bad thread count\n"); return 2; } }
         else if (!strcmp(a, "--no-dither")) dither = 0;
+        else if (!strcmp(a, "--no-extend")) extend = 0;
         else if (OPT("-q", "--quiet")) quiet = 1;
         else if (!strcmp(a, "--decode")) decode = 1;
         else if (a[0] == '-' && a[1]) { fprintf(stderr, TOOL_NAME ": unknown option '%s'\n", a); usage(stderr); return 2; }
@@ -240,15 +321,15 @@ static int run(int argc, char **argv)
     if (!in || !out) { usage(stderr); return 2; }
     if (!decode && rate <= 0) { fprintf(stderr, TOOL_NAME ": the output rate is missing (-r)\n"); return 2; }
 
-    int bits = profile == LXSRC_PROFILE_MAX64 ? OUT_F64 : OUT_F32;
+    int bits = is64(profile) ? OUT_F64 : OUT_F32;
     if (bits_s) {
         if (!strcmp(bits_s, "f32")) bits = OUT_F32;
         else if (!strcmp(bits_s, "f64")) bits = OUT_F64;
         else if (!strcmp(bits_s, "16") || !strcmp(bits_s, "24") || !strcmp(bits_s, "32")) bits = atoi(bits_s);
         else { fprintf(stderr, TOOL_NAME ": bits must be f32, f64, 16, 24 or 32\n"); return 2; }
     }
-    if (bits == OUT_F64 && profile != LXSRC_PROFILE_MAX64 && !decode) {
-        fprintf(stderr, TOOL_NAME ": float64 output needs the profile max64 (-p max64)\n"); return 2;
+    if (bits == OUT_F64 && !is64(profile) && !decode) {
+        fprintf(stderr, TOOL_NAME ": float64 output needs the profile max64 or fatality (-p max64, -p fatality)\n"); return 2;
     }
     if (threads <= 0) { threads = cpu_count() - 1; if (threads < 1) threads = 1; }
 
@@ -306,21 +387,39 @@ static int run(int argc, char **argv)
         if (!probe) {
             lxio_free(&pcm);
             fprintf(stderr, TOOL_NAME ": cannot create a resampler for %ld -> %ld Hz, profile %s%s\n", fi, fo_rate,
-                    profile_name(profile), profile == LXSRC_PROFILE_MAX64 ? " (needs the double build)" : "");
+                    profile_name(profile), is64(profile) ? " (needs the double build)" : "");
             return 1;
         }
+        long guard = 0;
+        lxsrc_dimensions(probe, NULL, &guard, NULL);
         lxsrc_destroy(probe);
         nout = (long)n64;
-        long got;
-        if (profile == LXSRC_PROFILE_MAX64) {
-            yd = malloc(sizeof(double) * (size_t)ch * (size_t)(nout > 0 ? nout : 1));
-            got = yd ? lxsrc_offline_f64_f64_ch(fi, fo_rate, LXSRC_PROFILE_MAX64, ch, pcm.x, nin, yd, threads) : -2;
-        } else {
-            lxsrc_cfg cfg;
-            lxsrc_profile_cfg(profile, fi, fo_rate, &cfg);
-            yf = malloc(sizeof(float) * (size_t)ch * (size_t)(nout > 0 ? nout : 1));
-            got = yf ? lxsrc_offline_f64_ch(fi, fo_rate, profile == LXSRC_PROFILE_DEFAULT ? NULL : &cfg, ch, pcm.x, nin, yf, threads) : -2;
+        /* edge extrapolation: P input frames at each end, a multiple of the input step of the rate ratio, so the
+         * output of the extended signal contains the output of the file exactly, Po frames in */
+        long ga = fi, gb = fo_rate;
+        while (gb) { const long gt = ga % gb; ga = gb; gb = gt; }
+        const long qs = fi / ga, P = extend && nin > 0 ? (guard + qs - 1) / qs * qs : 0;
+        const long Po = (long)((long long)P * fo_rate / fi);
+        const long nine = nin + 2 * P;
+        const long long ne64 = (long long)nine * fo_rate / fi;
+        double *xe = P ? extend_edges(pcm.x, nin, ch, P) : pcm.x;
+        long got = -2;
+        if (xe && ne64 <= LONG_MAX) {
+            const long noute = (long)ne64;
+            if (is64(profile)) {                 /* any output format: the 64-bit result is converted when written */
+                yd = malloc(sizeof(double) * (size_t)ch * (size_t)(noute > 0 ? noute : 1));
+                got = yd ? lxsrc_offline_f64_f64_ch(fi, fo_rate, profile, ch, xe, nine, yd, threads) : -2;
+                if (got == noute && Po) memmove(yd, yd + (size_t)ch * Po, sizeof(double) * (size_t)ch * (size_t)nout);
+            } else {
+                lxsrc_cfg cfg;
+                lxsrc_profile_cfg(profile, fi, fo_rate, &cfg);
+                yf = malloc(sizeof(float) * (size_t)ch * (size_t)(noute > 0 ? noute : 1));
+                got = yf ? lxsrc_offline_f64_ch(fi, fo_rate, profile == LXSRC_PROFILE_DEFAULT ? NULL : &cfg, ch, xe, nine, yf, threads) : -2;
+                if (got == noute && Po) memmove(yf, yf + (size_t)ch * Po, sizeof(float) * (size_t)ch * (size_t)nout);
+            }
+            if (got == noute) got = nout;
         }
+        if (xe && xe != pcm.x) free(xe);
         lxio_free(&pcm);
         if (got != nout) {
             free(yf); free(yd);

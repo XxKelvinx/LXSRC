@@ -1,5 +1,77 @@
 # Changelog
 
+## 1.5.0 - 2026-12-09
+
+1.4.0 was not released on its own; its changes (below) are part of 1.5.0.
+
+### New profile "fatality"
+- `LXSRC_PROFILE_FATALITY`, in the tool `-p fatality`: the profile for the "Balanced" ranking of the HydrogenAudio
+  SRC comparison (src.hydrogenaudio.org, 96 -> 44.1 kHz). Result there, float64 in and out: **99.89 %**
+  Balanced (spectrogram 99.68 %, Nyquist filter 99.83 %, aliasing, intermodulation, impulse frequency, gapless
+  and alias rejection 100 %, delay 0 samples; pre-ringing 16.64 %, which has weight 0 in "Balanced").
+- Transforms in double-double, about 106 bits: the windowed input is formed exactly (product of two doubles as
+  hi + lo), both FFTs run in double-double arithmetic (error-free transforms after Knuth and Dekker), the 1/N
+  is a double-double division, and each output sample is rounded to double once. Twiddles come from the exact
+  rational angle (octant reduction in integers, Taylor series in double-double, addition theorem).
+- Taper: the integral of a Kaiser window (beta 27.1) over the last 47.5 Hz below Nyquist. Guard 400 ms
+  (19 cycles of the taper), block geometry as "max 64 bit", latency 1200 ms.
+- Phase at the band edge: the group delay falls in a Gaussian step (centre 45.5 Hz below Nyquist, standard
+  deviation 13.5 Hz) to -63.7 ms, so the last few dozen Hz leave the filter up to 63.7 ms early and the ringing
+  of the steep edge sits before an event instead of around it. The magnitude is unchanged; below about 120 Hz
+  under Nyquist the phase is zero (linear phase, no delay) as in every other profile.
+- The parameters come from a search against the site's own Octave scoring scripts (spectrogram and bandwidth
+  score, with the impulse-frequency score held at 100 % as a constraint). The phase step trades the
+  pre-ringing score for the spectrogram score; for music the region concerned lies above 21.9 kHz at 44.1 kHz.
+- Bit-identical on every CPU path and platform like the other profiles; 9 new golden hashes (6 stereo, 3 mono).
+  Mono uses the same complex transforms as stereo and gives exactly the left channel of a stereo run.
+  Double build only (`lxsrc_create_profile()` returns NULL with `-DLXSRC_F32`).
+
+### Double-double FFT: speed
+- Odd radices (3, 5, 7, ... up to 63) use the symmetric butterfly (inputs j and p - j share cosine and sine)
+  instead of the O(p^2) DFT: about half the operations.
+- AVX2 + FMA path with 4 lanes. Every lane runs the operation sequence of the scalar code; the one fused
+  operation is the error term of the exact product (`fma(a, b, -a*b)`), which equals Dekker's splitting result
+  of the generic path as long as no product is subnormal. Blocks with an input sample below 2^-500 (other than
+  zero) go through the generic code, and taper values below 2^-300 are set to zero, so that case never comes up.
+  The AVX2 path needs FMA3 as well (checked separately); without it the generic code runs.
+- FFT plans: every twiddle of every stage is read from one table of W_n, so building the plans takes 4.5 ms
+  instead of 64 ms (96 -> 44.1 kHz).
+- 96 -> 44.1 kHz stereo, one thread, AVX2: 13.5x -> 80x realtime against the first version of the profile; the
+  generic path went from 13.5x to 21x (odd radices). Output bits unchanged by these steps.
+
+### Other
+- `lxsrc_bench -m fatality`.
+- `tests/run_aarch64_qemu.sh` builds the double-double files as well.
+
+## 1.4.0 - 2026-12-09 (part of 1.5.0)
+
+### Profile "max 64 bit": Kaiser taper
+- The taper of "max 64 bit" is now the integral of a Kaiser window (beta 32) over 40 Hz below Nyquist instead
+  of the Planck taper over 100 Hz. Its impulse response falls to the window's sidelobe level within about
+  0.25 s; the Planck kernel only decays like exp(-sqrt(t)), so at 100 Hz width it was still near -280 dB where
+  a 0.6 s window cuts it. The tables are computed with `+ - * /` only (I0 by its power series, the integral by
+  24-point Gauss-Legendre per bin), so the output stays bit-identical across platforms and CPU paths.
+- Passband up to fn - 40 Hz (22010 Hz at 44.1 kHz) instead of fn - 100 Hz. Guard 400 ms as before (16 cycles of
+  the 40 Hz taper), so latency, block length and speed are unchanged.
+- Measured with Python ports of the scoring scripts of the HydrogenAudio SRC comparison (96 -> 44.1 kHz,
+  float64 in and out): impulse frequency 82.95 % -> 99.43 % (average stopband -280.4 -> -336.1 dB), alias
+  rejection 67.54 % -> 100 % (the worst copy was -121.6 dB at the band edge; now no copy rises above the
+  analysis floor, at least -189.8 dB), bandwidth 99.63 % -> 99.85 %.
+- New output bits for "max 64 bit": its 9 golden hashes (6 stereo, 3 mono) are new. All other profiles give the
+  same bits as 1.3.x.
+
+### Tool: edge extrapolation
+- `lxsrc` continues each end of the file by linear prediction (Burg, order 32, fitted on up to 16384 frames
+  next to that end) over the guard of the resampler, faded out over its outer half, and writes only the frames
+  of the file itself. A file that does not start or end in silence (a track cut from a gapless album, a signal
+  split in two) no longer rings at its ends, and two converted halves join cleanly again: the gapless test of
+  the HydrogenAudio comparison goes from 0.4 % (join error -12 dB) to 100 % (-89.6 dB). An end that is digital
+  silence over the whole fitted stretch is continued with silence, so files with silent ends give the same
+  output as before.
+  `--no-extend` switches it off.
+- The library is unchanged here: `lxsrc_offline*()` and streaming still treat the signal as silent outside
+  the given samples.
+
 ## 1.3.1 - 2026-12-07
 
 ### Build

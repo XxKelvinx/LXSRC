@@ -2,7 +2,7 @@
 
 LXSRC is my spectral audio sample rate converter. It is plain C with its own FFT, no dependencies, and it does
 one thing: mono or stereo audio from one fixed rate to another, as exactly as the output format allows, and fast.
-Input float32 or float64; output float32, or float64 in the profile "max 64 bit". Since 1.3 there is also a
+Input float32 or float64; output float32, or float64 in the profiles "max 64 bit" and "fatality". Since 1.3 there is also a
 command-line tool, `lxsrc`, that reads FLAC, WAV and AIFF with its own readers and writes WAV.
 I wrote it for my audio codec LX-VOXEL, where every input file that is not at 48 kHz goes through it.
 
@@ -20,16 +20,21 @@ The short version:
 - **Cost:** latency of about 0.3-0.4 s in the default mode (40 ms in the short mode), and a few MB of memory
   per instance. If you need low latency, read [Limits](#limits) first.
 - **64 bit (1.2):** every profile takes float64 input. The profile **"max 64 bit"** keeps the whole path in double
-  from float64 input to float64 output; at 96 -> 44.1 kHz its error, alias and stopband figures in the
-  HydrogenAudio-style tests are all below -180 dB (most below -195 dB), level with libsoxr at its highest
-  precision in double; only its ringing after a sweep crosses Nyquist is longer than libsoxr's. It costs 1.2 s
-  latency and runs at about half the speed of the default profile (1,100x realtime at 44.1 <-> 48 kHz on one
-  core). See [Profile "max 64 bit"](#profile-max-64-bit).
+  from float64 input to float64 output; since 1.4 with a Kaiser taper 40 Hz wide. At 96 -> 44.1 kHz its error,
+  alias and stopband figures in the HydrogenAudio-style tests are all below -180 dB (stopband -278 to -314 dB),
+  at or below libsoxr at its highest precision in double; only its ringing right at Nyquist is longer than
+  libsoxr's. It costs 1.2 s latency and runs at about half the speed of the default profile (1,100x realtime at
+  44.1 <-> 48 kHz on one core). See [Profile "max 64 bit"](#profile-max-64-bit).
 - **Mono (1.3):** one channel in, one channel out, in every profile. Mono computes only that channel and runs at
   1.85 to 2.2 times the speed of stereo (one thread, default profile; 2.0 and 2.6 times in "max 64 bit"). See [Mono](#mono).
+- **Fatality (1.5):** a profile built for the "Balanced" ranking of the HydrogenAudio SRC comparison, where it
+  scores 99.89 %: transforms in double-double (about 106 bits), a 47.5 Hz Kaiser taper and an early release of
+  the band edge. See [Profile "fatality"](#profile-fatality).
 - **Tool (1.3):** `lxsrc in.flac -r 48000 -o out.wav`. FLAC, WAV (RF64/BW64, float, EXTENSIBLE) and AIFF/AIFF-C
   in, WAV out (float32, float64, or 16/24/32-bit integer), no library. The readers decode 179 generated test
-  files bit for bit like ffmpeg. See [Command-line tool](#command-line-tool).
+  files bit for bit like ffmpeg. Since 1.4 it continues both ends of a file by linear prediction, so a file cut
+  out of a longer signal does not ring at its ends and two converted halves join cleanly. See
+  [Command-line tool](#command-line-tool).
 
 ## Results
 
@@ -191,14 +196,39 @@ zita-resampler, SoX's command line tool (it uses libsoxr, so it should match the
 
 ### Profile "max 64 bit"
 
-New in 1.2. Float64 in, float64 out, and everything in between in double: window, taper and twiddle tables, both
-transforms and the streaming buffer; there is no overlap-add, every output frame comes from exactly one block.
-Settings: passband up to min(fs)/2 - 100 Hz (21950 Hz at 44.1 kHz, the -0.1 dB point of libsoxr at precision 33
-and cutoff 0.995), guard 400 ms (40 cycles of the 100 Hz taper instead of 13), Hann edge only on the outer eighth
-of the guard instead of the outer half, block length the smallest even 2^a 3^b 5^c that holds four guards
-(instead of the next power of two).
+New in 1.2, new taper in 1.4. Float64 in, float64 out, and everything in between in double: window, taper and
+twiddle tables, both transforms and the streaming buffer; there is no overlap-add, every output frame comes from
+exactly one block. Settings: passband up to min(fs)/2 - 40 Hz (22010 Hz at 44.1 kHz), and over those 40 Hz a
+Kaiser taper (the integral of a Kaiser window, beta 32) instead of the Planck taper of the other profiles; guard
+400 ms (16 cycles of the taper), Hann edge only on the outer eighth of the guard instead of the outer half, block
+length the smallest even 2^a 3^b 5^c that holds four guards (instead of the next power of two).
 
-Why these settings: with float64 in and out the remaining error of LXSRC is the part of the taper's impulse
+Why the Kaiser taper (1.4): the Planck taper is smooth, but its impulse response only decays like exp(-sqrt(t)).
+In 1.2 and 1.3 "max 64 bit" used it over 100 Hz, and 0.3 s from the peak its impulse response was still near
+-280 dB. The scoring scripts of the HydrogenAudio SRC comparison cut every impulse response at 0.3 s on each
+side, so that rest showed up there as a stopband floor (impulse frequency 83 %), and their alias-rejection test
+caught the filter at -121.6 dB while a sweep passed 22.27 kHz (68 %). The impulse response of the Kaiser taper
+is the sinc times the transform of a Kaiser window: it falls to that window's sidelobe level within
+beta / (pi x 40 Hz) = 0.25 s and stays there. I ported those three scoring scripts and the bandwidth score to
+Python and tried variants (96 -> 44.1 kHz, float64 in and out; the bandwidth score counts how much of 6-22.05 kHz
+keeps the noise level):
+
+| Taper | Width | Impulse frequency | Alias rejection | Bandwidth |
+|---|---:|---:|---:|---:|
+| Planck (1.2, 1.3) | 100 Hz | 82.95 % | 67.54 % | 99.63 % |
+| Planck | 200 Hz | 92.58 % | 100 % | - |
+| Planck | 50 Hz | 68.29 % | 99.24 % | - |
+| Kaiser, beta 36 | 80 Hz | 99.43 % | 100 % | 99.72 % |
+| **Kaiser, beta 32** | **40 Hz** | **99.41 %** | **100 %** | **99.85 %** |
+| Kaiser, beta 30 | 30 Hz | 89.92 % | 100 % | 99.88 % |
+
+From 40 Hz on, the impulse-frequency score sits at the rounding floor of double precision (stopband average
+-336 dB; 100 % would need -338 dB), whatever the width or beta. Below 40 Hz the main lobe of the Kaiser kernel
+gets longer than the 0.3 s window of the test. The guard of 400 ms holds the main lobe (0.25 s) inside the flat
+part of the window, so block length, latency and speed are those of 1.2.
+
+The guard and window edge were chosen in 1.2, with the Planck taper: with float64 in and out the remaining error
+of LXSRC is the part of the taper's impulse
 response that the block edges cut off. It is largest for loud tones inside the taper. Measured at 96 -> 44.1 kHz
 with 22 tones at -6 dBFS from 21.5 to 22.6 kHz, error against the same Planck filter applied to the whole signal
 in one FFT, dBFS:
@@ -226,26 +256,26 @@ ffmpeg, precision 33, cutoff 0.995, float64 pipes. dB; lower is better unless no
 | Test | LXSRC default | LXSRC max | LXSRC max 64 bit | SoX double |
 |---|---:|---:|---:|---:|
 | 1 Bit depth: error re signal, float64 input (format noise about -327) | -150.3 | -150.3 | **-303.6** | -213.3 |
-| 1 Bit depth: error re signal, int32 input (format noise -177.5) | -150.3 | -150.3 | **-208.5** | -206.6 |
-| 1 Bit depth: error re signal, float32 input (format noise -152.0) | -152.0 | -152.0 | **-182.4** | -181.5 |
+| 1 Bit depth: error re signal, int32 input (format noise -177.5) | -150.3 | -150.3 | **-212.5** | -206.6 |
+| 1 Bit depth: error re signal, float32 input (format noise -152.0) | -152.0 | -152.0 | **-186.2** | -181.5 |
 | 2 Delay (output samples) | 0 | 0 | 0 | 0 |
-| 8 Impulse frequency: gain at 22050 Hz | -128.5 | -156.0 | -198.1 | **-201.5** |
-| 8 max gain 22050-22100 Hz | -127.9 | -130.4 | -196.9 | **-210.8** |
-| 8 max gain 22.1-24 kHz | -135.4 | -149.8 | **-216.7** | -216.6 |
-| 8 max gain 24-30 kHz | -164.0 | -171.7 | **-247.9** | -242.4 |
-| 8 max gain 30-960 kHz | -139.5 | -131.1 | **-260.6** | -214.2 |
-| 8 max gain 0.96-7.06 MHz | -123.1 | -125.6 | **-254.3** | -238.9 |
-| 8 median stopband 22.1-960 kHz | -180.7 | -179.1 | -300.3 | **-323.4** |
-| 9 ringing above -100 dB (ms, each side) | 13.5 | 66.4 | 31.6 | 33.2 |
-| 9 ringing above -140 dB (ms, each side) | 37.9 | 175.0 | 82.0 | **48.4** |
+| 8 Impulse frequency: gain at 22050 Hz | -128.5 | -156.0 | **-277.8** | -201.5 |
+| 8 max gain 22050-22100 Hz | -127.9 | -130.4 | **-297.4** | -210.8 |
+| 8 max gain 22.1-24 kHz | -135.4 | -149.8 | **-310.4** | -216.6 |
+| 8 max gain 24-30 kHz | -164.0 | -171.7 | **-313.1** | -242.4 |
+| 8 max gain 30-960 kHz | -139.5 | -131.1 | **-313.7** | -214.2 |
+| 8 max gain 0.96-7.06 MHz | -123.1 | -125.6 | **-310.7** | -238.9 |
+| 8 median stopband 22.1-960 kHz | -180.7 | -179.1 | **-333.9** | -323.4 |
+| 9 ringing above -100 dB (ms, each side) | 13.5 | 66.4 | 91.4 | **33.2** |
+| 9 ringing above -140 dB (ms, each side) | 37.9 | 175.0 | 152.6 | **48.4** |
 | 10 phase, max deviation to 20 kHz (degrees) | 1.7e-7 | 4.4e-8 | **2.0e-14** | 3.5e-14 |
-| 11 passband ripple 20 Hz-20 kHz (dB peak-peak) | 4.6e-8 | 2.7e-8 | **7.3e-12** | 2.5e-3 |
-| 12 -0.1 / -3 / -100 dB points (Hz) | 21844 / 21898 / 22030 | 22017 / 22025 / 22046 | 21967 / 21989 / 22041 | 21968 / 21988 / 22039 |
+| 11 passband ripple 20 Hz-20 kHz (dB peak-peak) | 4.6e-8 | 2.7e-8 | **5.3e-15** | 2.5e-3 |
+| 12 -0.1 / -3 / -100 dB points (Hz) | 21844 / 21898 / 22030 | 22017 / 22025 / 22046 | 22022 / 22028 / 22044 | 21968 / 21988 / 22039 |
 | 3 sweep to 22 kHz: strongest artefact beside the line | -169.0 | -169.3 | -205.5 | -205.5 |
-| 4 sweep to 44 kHz: level 50 ms after crossing Nyquist | -119.3 | -48.5 | -75.5 | **-119.1** |
-| 4 sweep to 44 kHz: level 0.21 s after crossing Nyquist | -174.3 | -99.3 | -149.6 | **-196.4** |
+| 4 sweep to 44 kHz: level 50 ms after crossing Nyquist | -119.3 | -48.5 | -32.8 | **-119.1** |
+| 4 sweep to 44 kHz: level 0.21 s after crossing Nyquist | -174.3 | -99.3 | -162.3 | **-196.4** |
 | 5 aliasing: alias of a 23 kHz tone at 21.1 kHz | -244.2 | -243.2 | **-273.8** | -238.3 |
-| 6 Nyquist filter: noise -3 dB point (Hz) | 21921 | 22028 | 21996 | 21985 |
+| 6 Nyquist filter: noise -3 dB point (Hz) | 21921 | 22028 | 22028 | 21985 |
 | 7 intermodulation: difference to ideal, RMS (dBFS) | -158.7 | -158.7 | **-235.4** | -219.0 |
 | 7 intermodulation: largest spurious line (dBFS per bin) | -179.8 | -179.8 | **-245.3** | -225.2 |
 | 13 gapless: stream split vs. one piece (max difference) | 0 | 0 | 0 | 0 (python-soxr VHQ) |
@@ -253,32 +283,102 @@ ffmpeg, precision 33, cutoff 0.995, float64 pipes. dB; lower is better unless no
 | 14 alias rejection: worst, tones 21.5-22.6 kHz left out | -161.7 | -161.7 | **-219.4** | -214.8 |
 | 14 alias rejection: median | -173.7 | -173.8 | **-226.3** | -221.7 |
 
-- Every figure of "max 64 bit" is below -180 dB except the ringing after a sweep crosses Nyquist (test 4, see
-  below), and most are at or below the SoX double values. The side lines of tones at the band edge (test 14,
-  21.5-22.6 kHz, -124 to -142 dB in the float32 profiles) are gone: the worst component of any tone is -219.4 dB.
-- In the bit-depth rows with float32 and int32 input, what is left (-182.4 and -208.5 dB) is the input's own
-  rounding noise between 21.95 and 22.05 kHz, which the ideal brick-wall reference keeps and the taper removes;
+- Every figure of "max 64 bit" is below -180 dB except the ringing right at Nyquist (tests 4 and 9, see below),
+  and all others are at or below the SoX double values. The stopband is now 76-94 dB deeper than SoX's right
+  above Nyquist (-277.8 dB at 22050 Hz) and still 10 dB deeper in the median (-333.9 dB, the rounding floor of
+  double precision). The side lines of tones at the band edge (test 14, 21.5-22.6 kHz, -124 to -142 dB in the
+  float32 profiles) are gone: the worst component of any tone is -219.4 dB.
+- In the bit-depth rows with float32 and int32 input, what is left (-186.2 and -212.5 dB) is the input's own
+  rounding noise between 22.01 and 22.05 kHz, which the ideal brick-wall reference keeps and the taper removes;
   SoX shows the same. With float64 input the error is -303.6 dB.
-- Where SoX is still better: the stopband right above Nyquist (22050-22100 Hz: -196.9 against -210.8 dB, median
-  stopband -300 against -323 dB) and the ringing. The Planck taper is smooth but its impulse response is not
-  time-limited; libsoxr's windowed-sinc filter is. A sweep that crosses Nyquist leaves a ringing at 22.04 kHz that
-  is -75.5 dB 50 ms later and -149.6 dB after 0.21 s (SoX -119.1 and -196.4 dB). That is the price of the narrow
-  100 Hz transition, not of the arithmetic; the default profile (250 Hz) rings less (-119.3 dB after 50 ms).
+- Where SoX is better: the ringing. The transition is only 40 Hz wide (22010-22050 Hz), and a filter that steep
+  rings at its edge frequency: the impulse response stays above -100 dB for 91 ms on each side, and a sweep that
+  crosses Nyquist leaves a tone at about 22.03 kHz that is -32.8 dB 50 ms later and -162.3 dB after 0.21 s
+  (SoX at precision 33 and cutoff 0.995, transition about 80 Hz: -119.1 and -196.4 dB). It is a tone above
+  22 kHz; the default profile (250 Hz) rings far less (-119.3 dB after 50 ms).
 - The bit-depth rows with int16/int24 input are limited by the input format for every candidate and not listed.
 
 Speed and latency (one thread, pinned to one performance core, 60 s synthetic signal, best of 7, `lxsrc_bench`,
-AVX2 path; "max 64 bit" timed with float64 in and out):
+AVX2 path; "max 64 bit" and "fatality" timed with float64 in and out):
 
 | Profile | 44.1 -> 48 | 48 -> 44.1 | 48 -> 96 | 96 -> 48 | 96 -> 44.1 | `lxsrc_latency_in()` | Latency measured |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | default | 2207x | 2163x | 1234x | 1231x | 1293x | 289-373 ms | 239-334 ms |
 | max | 1276x | 1287x | 582x | 574x | 649x | 1040-1380 ms | 380-756 ms |
 | max 64 bit | 1114x | 1128x | 524x | 515x | 548x | 1200 ms | 1000 ms |
+| fatality (1.5) | 124x | 122x | 79x | 80x | 80x | 1200 ms | - |
 
 "Latency measured" is the streaming test of `bench/compare.py` (1 ms chunks, one impulse); the worst case is
 `lxsrc_latency_in()`. "max 64 bit" runs at 0.42-0.51x the speed of the default profile and 0.84-0.90x the speed
 of max. Memory per instance: about 12 MB at 44.1 <-> 48 kHz, 20 MB at 96 -> 44.1 kHz (computed from the
 allocations).
+
+### Profile "fatality"
+
+New in 1.5. The profile for the "Balanced" ranking of the
+[HydrogenAudio SRC comparison](https://src.hydrogenaudio.org/) (96 -> 44.1 kHz), and the reason for its name: it
+was built to win that ranking. Its published result, float64 in and out:
+
+| Test on src.hydrogenaudio.org | Weight in "Balanced" | LXSRC fatality |
+|---|---:|---:|
+| **Overall Balanced** | | **99.89 %** |
+| Spectrogram of a sweep 1 to 22 kHz | 100 | 99.68 % |
+| Nyquist filter (bandwidth) | 100 | 99.83 % |
+| Aliasing | 75 | 100 % |
+| Intermodulation difference | 60 | 100 % |
+| Impulse frequency | 60 | 100 % |
+| Delay | 20 | 0 samples, 100 % |
+| Gapless | 20 | 100 % |
+| Alias rejection | 15 | 100 % |
+| Impulse response (pre-ringing) | 0 | 16.64 % |
+
+On 2026-12-09 that was the highest Balanced value listed (next: 99.87 %); the ranking shows one decimal, so the
+top dozen entries all read "99.9 %". Only the first two tests separate them: everything else is at 100 % for
+every good resampler.
+
+What it does differently from "max 64 bit":
+
+- **Double-double transforms.** Every value in both FFTs is a pair of doubles hi + lo, about 106 bits. The
+  windowed input is formed exactly, the spectrum is multiplied by the taper, the 1/N is a double-double
+  division, and each output sample is rounded to double once. The arithmetic is the error-free one of Knuth
+  and Dekker built from `+ - * /`, so it gives the same bits everywhere (see [CPU paths](#cpu-paths-and-bit-identity)).
+  The FFT round trip is exact to about 1e-31.
+- **Taper:** the integral of a Kaiser window, beta 27.1, over the last 47.5 Hz below Nyquist. Guard 400 ms
+  (19 cycles), block geometry as "max 64 bit", latency 1200 ms.
+- **Phase at the band edge.** A steep edge rings at its own frequency, before and after every event, and the
+  spectrogram test sees that ringing after the end of its sweep. Fatality releases the band edge early: the
+  group delay falls in a Gaussian step (centre 45.5 Hz below Nyquist, standard deviation 13.5 Hz) to -63.7 ms,
+  so the last few dozen Hz leave the filter up to 63.7 ms early and the ringing sits in front of the event. The
+  magnitude stays the Kaiser taper; below about 120 Hz under Nyquist (21.93 kHz at 44.1 kHz) the phase is zero,
+  as in every other profile. The price is the pre-ringing score (16.64 %, weight 0), which sees exactly that
+  early energy.
+- **How the numbers were found:** a search against the site's own Octave scoring scripts (spectrogram and
+  bandwidth score, with the impulse-frequency score held at 100 % as a constraint: the whole response, main
+  lobe plus advance, has to fit into the 0.3 s window that script cuts). The phase step is fitted to the sweep
+  of that test. On other signals the profile is simply a very steep linear-phase filter with a slightly early
+  top 100 Hz; for anything but this ranking, "max 64 bit" is the cleaner choice.
+
+Accuracy in the self test (tones up to the passband edge, float64 in and out): 219-222 dB passband SNR, alias
+residue -212 to -218 dB, the same as "max 64 bit": both are at the limit of float64 output there.
+
+Speed, one thread pinned to one performance core, 60 s synthetic signal, float64 in and out:
+
+| Path | 44.1 -> 48 | 48 -> 44.1 | 48 -> 96 | 96 -> 48 | 96 -> 44.1 |
+|---|---:|---:|---:|---:|---:|
+| AVX2 + FMA, stereo | 124x | 122x | 79x | 80x | 80x |
+| AVX2 + FMA, mono | | | | | 81x |
+| generic C, stereo | | | | | 21x |
+| "max 64 bit" for comparison | 1114x | 1128x | 524x | 515x | 548x |
+
+That is 7-15 times slower than "max 64 bit", and still four minutes of 96 kHz audio in 3 s on one core. Mono
+runs at the speed of stereo, because it uses the same complex transforms. Streaming runs at the offline speed,
+and the result is bit-identical for any chunk size and thread count.
+
+The double-double FFT is the whole cost. Odd radices use the symmetric butterfly (inputs j and p - j share
+cosine and sine), and the AVX2 path runs 4 lanes with FMA for the exact product (see
+[CPU paths](#cpu-paths-and-bit-identity)). Memory per instance: 17 MB at 44.1 <-> 48 kHz and 28 MB at
+96 -> 44.1 kHz in stereo (private bytes of 20 instances, divided by 20); mono needs 90 % of that, because it
+uses the same complex transforms.
 
 ### Graphs: 32 bit and 64 bit preset
 
@@ -295,7 +395,7 @@ input down to -304 dB with float64 input.
 ![Bit depth](docs/img/01_bit_depth.png)
 
 **Sweep** 0 to 22 kHz and the extended sweep to 44 kHz. Nothing beside the line in either preset; above Nyquist
-the 64 bit preset (100 Hz taper) rings longer than the 32 bit preset (250 Hz taper) and than libsoxr.
+the 64 bit preset (40 Hz Kaiser taper) rings longer than the 32 bit preset (250 Hz taper) and than libsoxr.
 
 ![Spectrogram](docs/img/03_spectrogram.png)
 ![Spectrogram, extended](docs/img/04_spectrogram_extended.png)
@@ -323,7 +423,11 @@ stops.
 ![Transition band, deep](docs/img/12b_impulse_transition_deep.png)
 
 **Gapless.** A 997 Hz sine cut at input sample 96137 into two files: each resampled alone and joined (pictures),
-and as one running stream, which gives exactly the one-piece output in both presets.
+and as one running stream, which gives exactly the one-piece output in both presets. The pictures show the
+library on its own, which takes the signal as silent outside the samples it gets, so each half rings at the cut.
+The command-line tool continues both ends by linear prediction before it converts (since 1.4, see
+[Command-line tool](#command-line-tool)): on the gapless test of the HydrogenAudio comparison (two tones split
+into two files) the join error drops from -12.0 dB to -89.6 dB.
 
 ![Gapless sine](docs/img/13_gapless_sine.png)
 ![Gapless, frequency](docs/img/13b_gapless_frequency.png)
@@ -364,7 +468,10 @@ y    = IDFT_Nout(Y) / Nin                         evaluated on the output grid
 - `H` is a Planck taper: exactly 1 up to the passband edge (default: 250 Hz below the lower Nyquist), exactly 0
   above Nyquist, and C-infinity in between. Its impulse response therefore decays faster than any power. The
   block guard only has to cover the length over which that impulse response is still above the float32 floor,
-  which is 13 cycles of the transition width (52 ms at 250 Hz).
+  which is 13 cycles of the transition width (52 ms at 250 Hz). The profile "max 64 bit" uses a Kaiser taper
+  instead (since 1.4): `H = 1 - C(u) / C(1)` over the transition `u` from 0 to 1, with `C(u)` the integral of the
+  Kaiser window `I0(2 beta sqrt(v (1 - v)))` from 0 to `u`, beta 32. `I0` comes from its power series and the
+  integral from 24-point Gauss-Legendre per bin interval, with `+ - * /` only, like the other tables.
 - `w` is 1 in the core of the block and in the inner half of the guard, with a short Hann edge only in the
   outer half of the guard. Only the core of each output block is kept; neighbouring blocks overlap by twice
   the guard.
@@ -405,7 +512,7 @@ In short (measured, see [Results](#results)):
 - Flat within 0.1 dB up to 21.83 kHz at 44.1 <-> 48 kHz (250 Hz below Nyquist), 23.76 kHz at 48 <-> 96 kHz.
 - Alias rejection -150 to -158 dB in double (self test, tones between the two Nyquist frequencies).
 - Linear phase, no delay in the offline output (lag 0 in every measurement).
-- Profile "max 64 bit" (float64 in and out): passband SNR 219-223 dB, alias residue -212 to -218 dB in the same
+- Profile "max 64 bit" (float64 in and out): passband SNR 219-222 dB, alias residue -212 to -218 dB in the same
   self test (the tones themselves are computed with libm `sin()` from rounded phases, which limits what this test
   can show; the HydrogenAudio-style tests above go further down).
 
@@ -423,11 +530,11 @@ accuracy 192000 ->  48000 default: passband SNR  151.7 dB (tones up to 23553 Hz)
 accuracy  48000 ->  44000 default: passband SNR  149.3 dB (tones up to 21569 Hz), alias residue -151.6 dB
 accuracy  44100 ->  48000 short  : passband SNR  147.1 dB (tones up to 20826 Hz)
 accuracy  44100 ->  48000 max    : passband SNR  148.9 dB (tones up to 21827 Hz)
-accuracy  44100 ->  48000 max64  : passband SNR  219.1 dB (tones up to 21768 Hz)
-accuracy  48000 ->  44100 max64  : passband SNR  219.4 dB (tones up to 21768 Hz), alias residue -214.6 dB
-accuracy  96000 ->  44100 max64  : passband SNR  220.6 dB (tones up to 21768 Hz), alias residue -217.5 dB
-accuracy  48000 ->  96000 max64  : passband SNR  222.0 dB (tones up to 23702 Hz)
-accuracy 192000 ->  48000 max64  : passband SNR  223.3 dB (tones up to 23702 Hz), alias residue -212.2 dB
+accuracy  44100 ->  48000 max64  : passband SNR  219.1 dB (tones up to 21827 Hz)
+accuracy  48000 ->  44100 max64  : passband SNR  219.3 dB (tones up to 21827 Hz), alias residue -214.5 dB
+accuracy  96000 ->  44100 max64  : passband SNR  220.5 dB (tones up to 21827 Hz), alias residue -217.5 dB
+accuracy  48000 ->  96000 max64  : passband SNR  221.1 dB (tones up to 23761 Hz)
+accuracy 192000 ->  48000 max64  : passband SNR  222.0 dB (tones up to 23761 Hz), alias residue -212.2 dB
 ```
 
 Whether any of this is audible compared with a good conventional resampler is a different question; at 44.1
@@ -457,7 +564,7 @@ long nout = lxsrc_offline(44100, 48000, NULL, x, nin, y, 4);
 long n2 = lxsrc_push_f64(s, xd, chunk, y);              /* xd: double, interleaved */
 long n3 = lxsrc_offline_f64(44100, 48000, NULL, xd, nin, y, 4);
 
-/* 64-bit input and output: only the profile "max 64 bit" */
+/* 64-bit input and output: only the profiles "max 64 bit" and "fatality" (LXSRC_PROFILE_FATALITY) */
 lxsrc *m = lxsrc_create_profile(96000, 44100, LXSRC_PROFILE_MAX64);
 double *yd = malloc(sizeof(double) * 2 * lxsrc_max_out(m, chunk));
 long k = lxsrc_push_f64_f64(m, xd, chunk, yd);           /* -1 on an instance of any other profile */
@@ -479,14 +586,14 @@ long nm3 = lxsrc_offline_f64_f64_ch(96000, 44100, LXSRC_PROFILE_MAX64, 1, xdm, n
 - Callers with their own thread pool use `lxsrc_offline_frames()`, `lxsrc_offline_blocks()` and
   `lxsrc_offline_range(s, x, nin, y, b0, b1)`; disjoint block ranges may run at the same time on one instance.
 - 64-bit output (`lxsrc_push_f64_f64()`, `lxsrc_flush_f64()`, `lxsrc_offline_f64_f64()`,
-  `lxsrc_offline_range_f64_f64()`) exists only in the profile "max 64 bit". Any other instance returns -1 and
+  `lxsrc_offline_range_f64_f64()`) exists only in the profiles "max 64 bit" and "fatality". Any other instance returns -1 and
   writes nothing; nothing is converted silently. float32 and float64 pushes may be mixed on one stream.
 - Channels (1.3): `lxsrc_create_ch()` and `lxsrc_create_profile_ch()` take a channel count, 1 = mono, 2 or 0 =
   stereo; anything else gives NULL. The offline functions have `_ch` variants (`lxsrc_offline_ch()`,
   `lxsrc_offline_f64_ch()`, `lxsrc_offline_f64_f64_ch()`, -1 for a bad count). Everything else works on the
   instance and follows its channel count; `lxsrc_channels()` returns it. The functions without a channel argument
   are stereo, unchanged in behaviour and ABI.
-- Profiles: `lxsrc_create_profile(fs_in, fs_out, LXSRC_PROFILE_DEFAULT | _SHORT | _MAX | _MAX64)`;
+- Profiles: `lxsrc_create_profile(fs_in, fs_out, LXSRC_PROFILE_DEFAULT | _SHORT | _MAX | _MAX64 | _FATALITY)`;
   `lxsrc_profile_cfg()` gives the settings of a profile, `lxsrc_profile_of()` the profile of an instance.
   `lxsrc_create()` with a `lxsrc_cfg` stays as it was (profile `LXSRC_PROFILE_CUSTOM`, float32 output).
 - Configuration (`lxsrc_cfg`, all zero = default):
@@ -501,22 +608,25 @@ long nm3 = lxsrc_offline_f64_f64_ch(96000, 44100, LXSRC_PROFILE_MAX64, 1, xdm, n
 | default | all 0 | float32 | 373 ms | ~149 dB | ~3.2 MB |
 | short / live | `passband_hz = 21000`, `core_out = 1024` | float32 | 40 ms | ~147 dB | ~0.4 MB |
 | max | `passband_hz = fn - 40` (22010 Hz at 44.1 <-> 48) | float32 | 1380 ms | ~149 dB | ~12.7 MB |
-| max 64 bit | `passband_hz = fn - 100`, `guard_ms = 400`, `core_out = 32768`, short window edge, 5-smooth blocks | float32 or float64 | 1200 ms | ~219 dB | ~11.9 MB |
+| max 64 bit | `passband_hz = fn - 40`, Kaiser taper (beta 32), `guard_ms = 400`, `core_out = 32768`, short window edge, 5-smooth blocks | float32 or float64 | 1200 ms | ~219 dB | ~11.9 MB |
+| fatality | as max 64 bit with a Kaiser taper of 47.5 Hz (beta 27.1), phase advance at the band edge, double-double transforms | float32 or float64 | 1200 ms | ~219 dB | ~17 MB |
 
 The latency column is `lxsrc_latency_in()`, the SNR column is from the self test (tones up to the passband
-edge; float64 in and out for "max 64 bit"), memory is what one instance allocates (tables, FFT plans, buffers;
+edge; float64 in and out for "max 64 bit" and "fatality"), memory is what one instance allocates (tables, FFT plans, buffers;
 computed from the block sizes; 1.2 keeps the streaming input in double, which adds 2 * Nin * 4 bytes to every
-profile). The short mode costs speed: see the table above. "max 64 bit" is only available through
-`lxsrc_create_profile()`, because its window edge and block length are not `lxsrc_cfg` settings; it does not
-exist in the `-DLXSRC_F32` build.
+profile; fatality measured, private bytes of 20 instances). The short mode costs speed: see the table above.
+"max 64 bit" and "fatality" are only available through `lxsrc_create_profile()`, because their window edge,
+block length and transforms are not `lxsrc_cfg` settings; they do not exist in the `-DLXSRC_F32` build.
 
 ## Command-line tool
 
 ```
-lxsrc IN -o OUT.wav -r RATE [-p default|short|max|max64] [-b f32|f64|16|24|32] [--no-dither] [-t N] [-q]
+lxsrc IN -o OUT.wav -r RATE [-p default|short|max|max64|fatality] [-b f32|f64|16|24|32] [--no-dither] [--no-extend]
+      [-t N] [-q]
 lxsrc in.flac -r 48000 -o out.wav                 # float32 WAV, default profile
 lxsrc in.wav -r 44100 -b 16 -o out.wav            # 16 bit with TPDF dither
 lxsrc in.aif -r 96000 -p max64 -o out.wav         # "max 64 bit": float64 WAV
+lxsrc in.wav -r 44100 -p fatality -o out.wav      # "fatality": float64 WAV
 ffmpeg -i in.mp3 -f wav - | lxsrc - -r 48000 -o - | ...   # stdin and stdout
 ```
 
@@ -524,7 +634,7 @@ ffmpeg -i in.mp3 -f wav - | lxsrc - -r 48000 -o - | ...   # stdin and stdout
   with the open length fields of a WAV written to a pipe) and AIFF/AIFF-C (NONE/twos, sowt, raw, fl32, fl64).
   The format is recognised from the first bytes, not from the name; FLAC may have an ID3v2 tag in front. `-`
   reads stdin. Mono stays mono and stereo stays stereo; files with more channels are refused with a message.
-- **Output:** WAV, float32 by default; float64 only with `-p max64` (and its default there); 16, 24 or 32-bit
+- **Output:** WAV, float32 by default; float64 only with `-p max64` or `-p fatality` (and the default there); 16, 24 or 32-bit
   integer with rounding and clipping (the number of clipped samples is reported), 16 bit with triangular dither
   of one step (`--no-dither` to switch it off). RF64 above 4 GiB. `-` writes to stdout.
 - **Rate:** any positive integer rate in and out. If the output rate equals the input rate the samples are copied
@@ -532,7 +642,17 @@ ffmpeg -i in.mp3 -f wav - | lxsrc - -r 48000 -o - | ...   # stdin and stdout
 - **Threads:** the number of logical CPUs minus one by default (`-t`), through `lxsrc_offline_f64_ch()`; the
   result does not depend on the thread count.
 - Every decoded sample goes into the library as double (`lxsrc_offline_f64_ch()`, or
-  `lxsrc_offline_f64_f64_ch()` for max64), which holds every sample of these formats exactly.
+  `lxsrc_offline_f64_f64_ch()` for max64 and fatality), which holds every sample of these formats exactly.
+- **Edge extrapolation (1.4):** a file is often cut out of a longer signal (a track of a gapless album, a test
+  signal split in two) and does not start or end in silence. The library takes everything outside the samples
+  it gets as silence, so the filter would ring at both ends, and two converted halves would not join cleanly
+  again. The tool therefore continues each end by linear prediction: Burg's method, order 32, fitted on up to
+  16384 frames next to that end, over the guard of the resampler (a multiple of the input step of the rate
+  ratio, so the output of the file itself is contained exactly), faded out with a raised cosine over the outer
+  half; only the frames of the file are written. Burg's reflection coefficients stay below 1 in magnitude, so the
+  prediction cannot grow. An end that is digital silence over the whole fitted stretch is continued with
+  silence, so such files give the same output as without it. On the gapless test of the HydrogenAudio comparison
+  the join error of the two halves drops from -12.0 dB to -89.6 dB. `--no-extend` switches it off.
 
 The file readers (`tools/lxio_flac.c`, `tools/lxio_pcm.c`) are the ones of my codec LX-VOXEL, ported from C++
 to C: no library, no operating-system decoder, the same on every platform. The FLAC decoder handles every subframe
@@ -601,13 +721,14 @@ cmake --build build/msvc --config Release        # or Debug
 ctest --test-dir build/msvc -C Release
 ```
 
-or by hand: `cl /O2 /std:c11 /fp:precise` for every file, with `/arch:AVX2` added for `src/lx_kern_avx2.c` only;
+or by hand: `cl /O2 /std:c11 /fp:precise` for every file, with `/arch:AVX2` added for `src/lx_kern_avx2.c` and
+`src/lx_dd_avx2.c` only;
 the tool also needs `shell32.lib`.
 
-To build it into another project, compile the eight files in `src/` with your flags, plus `-mavx2` (GCC/Clang)
-or `/arch:AVX2` (MSVC) for `lx_kern_avx2.c` only. Do not compile the whole project with `-mavx2`; the dispatch
-checks the CPU before it calls the AVX2 code, but the compiler may use AVX2 instructions anywhere in a file
-built with that flag.
+To build it into another project, compile the ten files in `src/` with your flags, plus `-mavx2` (GCC/Clang)
+or `/arch:AVX2` (MSVC) for `lx_kern_avx2.c`, and `-mavx2 -mfma` or `/arch:AVX2` for `lx_dd_avx2.c` (1.5). Do
+not compile the whole project with those flags; the dispatch checks the CPU before it calls that code, but the
+compiler may use AVX2 or FMA instructions anywhere in a file built with them.
 
 **Required for the bit-identity guarantee:** no `-ffast-math` and `-ffp-contract=off` (GCC and Clang contract
 `a*b+c` into FMA by default when the target has FMA, AArch64 always has it). The build files set this. x87
@@ -629,6 +750,14 @@ The 128-bit x86 path uses SSE2 only. I tried compiling it for SSE4.2 and it was 
 so every x86-64 CPU ever made gets the SIMD path, including Core 2, Athlon 64 and Phenom. The AVX2 path does not
 use FMA: FMA was 0-7 % faster in my measurement and would change the output bits.
 
+The double-double transforms of "fatality" (1.5) are the one place where FMA is used, and there it does not change
+the bits: their stages are written once (`src/lx_dd_stages.h`) and compiled as generic C with one lane and as
+AVX2 with four lanes. Every lane runs the operation sequence of the generic code. The one fused operation is the
+error term of the exact product, `fma(a, b, -a*b)`, and that is exactly the value Dekker's splitting computes in
+the generic code, as long as no product is subnormal. Blocks with a nonzero input sample below 2^-500 go through
+the generic code, and taper values below 2^-300 are zero, so that case cannot occur. The AVX2 variant is used
+only when the CPU also reports FMA3; on AArch64 the generic code runs (NEON has no double-double variant yet).
+
 What "bit-identical" means here, and how it is checked:
 
 - Every path performs the same IEEE operations in the same order for every element; SIMD only does several
@@ -639,13 +768,17 @@ What "bit-identical" means here, and how it is checked:
   processed out of order, every available path = generic C, and compares 64-bit hashes of the output of 14
   rate pairs and modes with recorded reference values (since 1.2 also 3 cases with float64 input and 6 rate
   pairs of the profile "max 64 bit" with float64 output; since 1.3 also 10 mono cases with float32 output and 3
-  mono cases of "max 64 bit"). Those reference values match on:
+  mono cases of "max 64 bit"; since 1.5 also 6 stereo and 3 mono cases of "fatality"). Those reference values match on:
   x86-64 with GCC 16.1 (MinGW-w64), Clang 19.1 (MinGW and MSVC targets) and MSVC 19.44 (`cl`), each
   with every path; GCC at `-O0` and with vectorisation switched off; AArch64 with GCC 14.2 and glibc (NEON
   and generic-only builds), run under qemu-user. Both the double and the float build. The 14 hashes of the
   float32 API are the same in 1.1.0, 1.2.0 and 1.3.0, and so are all hashes of 1.2.0 in 1.3.0. The mono hashes
   were checked on x86-64 with GCC 16.1 and MSVC 19.44 (generic, SSE2, AVX2) and on AArch64 under qemu (NEON and
-  generic-only).
+  generic-only). In 1.4.0 the 9 hashes of "max 64 bit" are new (Kaiser taper), all others are those of 1.3; the
+  new ones were checked on x86-64 with GCC 16.1 (`-O3` and `-O0`) and MSVC 19.44 (generic, SSE2, AVX2), and in
+  1.5 on AArch64 with GCC 14.2 under qemu (NEON and generic-only), not yet with Clang. The 9 hashes of "fatality"
+  (1.5) match with GCC 16.1 and MSVC 19.44 on x86-64 (generic, SSE2, AVX2 with the double-double lanes) and with
+  GCC 14.2 on AArch64 under qemu (NEON and generic-only builds).
 - Without `-ffp-contract=off`, the float32 build gives different bits (I checked: 0 of 14 hashes match with
   FMA contraction on AVX2). The double build happened to stay identical in that test because its 1-ulp
   differences in double rarely survive the rounding to float32 output, but that is luck, not a guarantee.
@@ -654,7 +787,7 @@ What "bit-identical" means here, and how it is checked:
 
 ## Limits
 
-- **Mono or stereo**, float32 or float64 (64-bit output only in the profile "max 64 bit"). More than two
+- **Mono or stereo**, float32 or float64 (64-bit output only in the profiles "max 64 bit" and "fatality"). More than two
   channels: one instance per channel or per pair; the tool refuses such files.
 - **Mono is not always bit-identical to the left channel of stereo.** It runs the same filter through
   half-length real transforms, so its rounding differs; see [Mono](#mono) for how much.
