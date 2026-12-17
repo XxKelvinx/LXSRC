@@ -1,14 +1,14 @@
-  0x547bae4a39e38221ULL, /* 44100 -> 48000 default */
-  0x5752e5af45f662f4ULL, /* 48000 -> 44100 default */
+  0x6b17b8cc97c4fdc3ULL, /* 44100 -> 48000 default */
+  0xe5206ed7c6421f2dULL, /* 48000 -> 44100 default */
   0x74e7aea2696943ecULL, /* 48000 -> 96000 default */
-  0xa0e09c9e26be84f6ULL, /* 96000 -> 48000 default */
+  0xe30e3a1fb60936a8ULL, /* 96000 -> 48000 default */
   0xc04f64f89416f432ULL, /* 88200 -> 48000 default */
   0xa679213323321292ULL, /* 8000 -> 48000 default */
   0x26d88e33e9bca5f5ULL, /* 192000 -> 48000 default */
   0xb1a9afee8ac8b80aULL, /* 48000 -> 44000 default */
-  0x541f55822d48ddeaULL, /* 44100 -> 32000 default */
+  0xb98a3516c23df8dbULL, /* 44100 -> 32000 default */
   0x1b31ca4c2a241cdbULL, /* 22050 -> 48000 default */
-  0xf08b34eb87404afdULL, /* 44100 -> 48000 short */
-  0xa890a77d47fe0d02ULL, /* 48000 -> 44100 short */
-  0xdf56abc81a9163bfULL, /* 44100 -> 48000 max */
-  0x874f1aed2811afbaULL, /* 96000 -> 44100 max */
+  0x542cd03daa48bf39ULL, /* 44100 -> 48000 short */
+  0x83cf851529c1d4b0ULL, /* 48000 -> 44100 short */
+  0x2802d96ff9480cf7ULL, /* 44100 -> 48000 max */
+  0x400b9500619f354bULL, /* 96000 -> 44100 max */

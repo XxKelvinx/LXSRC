@@ -41,6 +41,36 @@ enum { K_UNSIGNED, K_SIGNED, K_FLOAT };
 /* `count` samples of `bytes` bytes each -> double. Integers are left-justified in 32 bits, full scale = 1. */
 static void to_double(const uint8_t *src, size_t count, int bytes, int big_endian, int kind, double *dst)
 {
+    /* the common little-endian formats in loops the compiler can vectorise; same values as the general code */
+    const uint16_t one = 1;
+    uint8_t host_le;
+    memcpy(&host_le, &one, 1);
+    if (host_le && !big_endian) {
+        if (kind == K_FLOAT && bytes == 4) {
+            for (size_t i = 0; i < count; i++) { float f; memcpy(&f, src + 4 * i, 4); const double v = f; dst[i] = isfinite(v) ? v : 0.0; }
+            return;
+        }
+        if (kind == K_FLOAT && bytes == 8) {
+            for (size_t i = 0; i < count; i++) { double v; memcpy(&v, src + 8 * i, 8); dst[i] = isfinite(v) ? v : 0.0; }
+            return;
+        }
+        if (kind == K_SIGNED && bytes == 2) {
+            for (size_t i = 0; i < count; i++) { int16_t s; memcpy(&s, src + 2 * i, 2); dst[i] = (double)s * (1.0 / 32768.0); }
+            return;
+        }
+        if (kind == K_SIGNED && bytes == 4) {
+            for (size_t i = 0; i < count; i++) { int32_t s; memcpy(&s, src + 4 * i, 4); dst[i] = (double)s * (1.0 / 2147483648.0); }
+            return;
+        }
+        if (kind == K_SIGNED && bytes == 3) {
+            for (size_t i = 0; i < count; i++) {
+                const uint8_t *p = src + 3 * i;
+                const uint32_t raw = ((uint32_t)p[0] << 8) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 24);
+                dst[i] = (double)(int32_t)raw * (1.0 / 2147483648.0);
+            }
+            return;
+        }
+    }
     if (kind == K_FLOAT) {
         for (size_t i = 0; i < count; i++, src += bytes) {
             uint64_t raw = 0;
@@ -69,8 +99,12 @@ static int fill(lxio_pcm *pcm, const char *format, const uint8_t *data, uint64_t
     const uint64_t count = frames * (uint64_t)pcm->channels;
     if (count == 0) return fail(pcm, "%s input contains no audio", format);
     if (count > ((size_t)-1) / sizeof(double)) return fail(pcm, "%s input: too large for this machine", format);
-    pcm->x = malloc((size_t)count * sizeof(double));
-    if (!pcm->x) return fail(pcm, "%s input: out of memory", format);
+    const size_t pad = lxio_room(pcm), room = pad * (size_t)pcm->channels;
+    if (room > (((size_t)-1) / sizeof(double) - (size_t)count) / 2) return fail(pcm, "%s input: too large for this machine", format);
+    pcm->base = malloc(((size_t)count + 2 * room) * sizeof(double));
+    if (!pcm->base) return fail(pcm, "%s input: out of memory", format);
+    pcm->pad = pad;
+    pcm->x = pcm->base + room;
     to_double(data, (size_t)count, bytes, big_endian, kind, pcm->x);
     pcm->frames = (size_t)frames;
     return 0;
@@ -217,9 +251,151 @@ int lxio_decode(const uint8_t *data, size_t size, lxio_pcm *pcm)
     return r;
 }
 
+size_t lxio_room(const lxio_pcm *pcm)
+{
+    const size_t limit = ((size_t)1 << 30) / sizeof(double);   /* the room is for edges, not for a second file */
+    const size_t r = pcm->room ? pcm->room(pcm, pcm->room_user) : 0;
+    return r < limit ? r : limit;
+}
+
 void lxio_free(lxio_pcm *pcm)
 {
-    free(pcm->x);
-    pcm->x = NULL;
-    pcm->frames = 0;
+    free(pcm->base);
+    pcm->base = pcm->x = NULL;
+    pcm->frames = pcm->pad = 0;
+}
+
+/* ------------------------------------------------------------------ streaming: find the samples in the first bytes */
+/* The chunk walks below follow lxio_decode_wav() and lxio_decode_aiff() up to the sample chunk; whatever they
+ * cannot settle from the first bytes alone (a format chunk behind the samples, a damaged header) is left to
+ * the whole-file readers (return -1). */
+static int wav_locate(const uint8_t *d, size_t size, size_t base, lxio_pcm *pcm, lxio_span *sp)
+{
+    pcm->format = "WAV";
+    if (size < 12) return 1;
+    if (!(tag(d, "RIFF") || tag(d, "RF64") || tag(d, "BW64")) || !tag(d + 8, "WAVE")) return -1;
+    const uint32_t riff_size = le32(d + 4);
+    unsigned format = 0, block_align = 0, valid_bits = 0;
+    int have_format = 0;
+    uint64_t ds64_data = 0;
+    size_t pos = 12;
+    for (;;) {
+        if (size - pos < 8) return 1;
+        const uint8_t *id = d + pos;
+        const uint64_t length = le32(d + pos + 4);
+        pos += 8;
+        if (tag(id, "data")) {
+            uint64_t limit = length;
+            if (length == 0xFFFFFFFFULL) limit = ds64_data ? ds64_data : LXIO_OPEN;
+            else if (length == 0 && (riff_size == 0 || riff_size == 0xFFFFFFFFU)) limit = LXIO_OPEN;
+            if (!have_format) return -1;
+            if (format != 1 && format != 3) return -1;
+            if (pcm->channels != 1 && pcm->channels != 2) return -1;
+            if (!(pcm->rate >= 1 && pcm->rate <= 2147483647U)) return -1;
+            int bytes = (pcm->bits + 7) / 8;
+            if (block_align >= (unsigned)pcm->channels && block_align % (unsigned)pcm->channels == 0)
+                bytes = (int)(block_align / (unsigned)pcm->channels);
+            pcm->is_float = format == 3;
+            if (pcm->is_float ? (bytes != 4 && bytes != 8) : (bytes < 1 || bytes > 4)) return -1;
+            if (valid_bits >= 1 && valid_bits <= (unsigned)(8 * bytes)) pcm->bits = (int)valid_bits;
+            sp->offset = base + pos;
+            sp->limit = limit;
+            sp->bytes = bytes;
+            sp->big_endian = 0;
+            sp->kind = pcm->is_float ? K_FLOAT : bytes == 1 ? K_UNSIGNED : K_SIGNED;
+            return 0;
+        }
+        if (length + (length & 1) >= size - pos) return 1;     /* the chunk is not complete in these bytes */
+        if (tag(id, "ds64") && length >= 24) ds64_data = le64(d + pos + 8);
+        else if (tag(id, "fmt ") && length >= 16) {
+            const uint8_t *f = d + pos;
+            format = le16(f);
+            pcm->channels = le16(f + 2);
+            pcm->rate = le32(f + 4);
+            block_align = le16(f + 12);
+            pcm->bits = le16(f + 14);
+            if (format == 0xFFFE && length >= 40) {
+                valid_bits = le16(f + 18);
+                format = le16(f + 24);
+            }
+            have_format = 1;
+        }
+        pos += (size_t)(length + (length & 1));
+    }
+}
+
+static int aiff_locate(const uint8_t *d, size_t size, size_t base, lxio_pcm *pcm, lxio_span *sp)
+{
+    pcm->format = "AIFF";
+    if (size < 12) return 1;
+    if (!tag(d, "FORM") || !(tag(d + 8, "AIFF") || tag(d + 8, "AIFC"))) return -1;
+    const int aifc = tag(d + 8, "AIFC");
+    const uint32_t form_size = be32(d + 4);
+    int have_format = 0, big_endian = 1, kind = K_SIGNED;
+    uint64_t frames = 0;
+    double rate = 0.0;
+    size_t pos = 12;
+    for (;;) {
+        if (size - pos < 8) return 1;
+        const uint8_t *id = d + pos;
+        const uint64_t length = be32(d + pos + 4);
+        pos += 8;
+        const uint8_t *c = d + pos;
+        if (tag(id, "SSND")) {
+            const int open = length == 0 && form_size == 0;          /* written to a pipe */
+            if (!have_format || (!open && length < 8)) return -1;
+            if (size - pos < 8) return 1;
+            uint64_t off = be32(c);
+            if (!open) off = min64(off, length - 8);
+            uint64_t limit = open ? LXIO_OPEN : length - 8 - off;
+            if (!(rate >= 1.0 && rate <= 2147483647.0) || (pcm->channels != 1 && pcm->channels != 2)) return -1;
+            pcm->rate = (uint32_t)lround(rate);
+            pcm->is_float = kind == K_FLOAT;
+            const int bytes = (pcm->bits + 7) / 8;
+            if (pcm->is_float ? (bytes != 4 && bytes != 8) : (bytes < 1 || bytes > 4)) return -1;
+            if (frames) limit = min64(limit, frames * (uint64_t)bytes * (uint64_t)pcm->channels);
+            sp->offset = base + pos + 8 + (size_t)off;
+            sp->limit = limit;
+            sp->bytes = bytes;
+            sp->big_endian = big_endian;
+            sp->kind = kind;
+            return 0;
+        }
+        if (length + (length & 1) >= size - pos) return 1;
+        if (tag(id, "COMM") && length >= 18) {
+            pcm->channels = be16(c);
+            frames = be32(c + 2);
+            pcm->bits = be16(c + 6);
+            const int exponent = (be16(c + 8) & 0x7FFF) - 16383 - 63;
+            const uint64_t mantissa = ((uint64_t)be32(c + 10) << 32) | be32(c + 14);
+            rate = ldexp((double)mantissa, exponent);
+            if (aifc && length >= 22) {
+                const uint8_t *comp = c + 18;
+                if (tag(comp, "NONE") || tag(comp, "twos") || tag(comp, "in24") || tag(comp, "in32")) {}
+                else if (tag(comp, "sowt")) big_endian = 0;
+                else if (tag(comp, "raw ")) kind = K_UNSIGNED;
+                else if (tag(comp, "fl32") || tag(comp, "FL32") || tag(comp, "fl64") || tag(comp, "FL64")) kind = K_FLOAT;
+                else return -1;
+            }
+            have_format = 1;
+        }
+        pos += (size_t)(length + (length & 1));
+    }
+}
+
+int lxio_locate(const uint8_t *data, size_t size, lxio_pcm *pcm, lxio_span *sp)
+{
+    const size_t skip = id3v2_length(data, size);
+    const uint8_t *d = data + skip;
+    const size_t n = size - skip;
+    if (has(d, n, 0, "fLaC")) return -1;
+    if ((has(d, n, 0, "RIFF") || has(d, n, 0, "RF64") || has(d, n, 0, "BW64")) && has(d, n, 8, "WAVE"))
+        return wav_locate(d, n, skip, pcm, sp);
+    if (has(d, n, 0, "FORM") && (has(d, n, 8, "AIFF") || has(d, n, 8, "AIFC"))) return aiff_locate(d, n, skip, pcm, sp);
+    return n < 12 ? 1 : -1;
+}
+
+void lxio_span_decode(const lxio_span *sp, const uint8_t *src, size_t count, double *dst)
+{
+    to_double(src, count, sp->bytes, sp->big_endian, sp->kind, dst);
 }

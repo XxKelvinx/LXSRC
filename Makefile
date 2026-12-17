@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# LXSRC 1.5.0 - plain Makefile (GCC or Clang, x86-64 / AArch64 / anything else with the generic path).
+# LXSRC 1.6.0 - plain Makefile (GCC or Clang, x86-64 / AArch64 / anything else with the generic path).
 #
 #   make              library, self test, benchmark, the lxsrc tool, double precision -> build/f64/
 #   make PREC=f32     the same with single-precision transforms (-DLXSRC_F32) -> build/f32/
@@ -13,7 +13,7 @@
 # The default flags keep IEEE semantics: no -ffast-math and -ffp-contract=off. Both are required for the
 # bit-identity guarantee (FMA contraction would change the rounding of a*b+c).
 
-VERSION := 1.5.0
+VERSION := 1.6.0
 
 ifeq ($(origin CC),default)
 CC      := gcc
@@ -78,7 +78,7 @@ $(BUILD)/lx_dd_avx2.o: src/lx_dd_avx2.c $(HDR) | $(BUILD)
 $(BUILD)/liblxsrc.a: $(OBJ)
 	$(AR) rcs $@ $^
 
-$(BUILD)/lxsrc_selftest$(EXE): tests/lxsrc_selftest.c tests/golden_f64.inc tests/golden_f32.inc tests/golden_in64_f64.inc tests/golden_in64_f32.inc tests/golden_max64.inc tests/golden_mono_f64.inc tests/golden_mono_f32.inc tests/golden_mono_max64.inc $(BUILD)/liblxsrc.a
+$(BUILD)/lxsrc_selftest$(EXE): tests/lxsrc_selftest.c tests/golden_f64.inc tests/golden_f32.inc tests/golden_in64_f64.inc tests/golden_in64_f32.inc tests/golden_max64.inc tests/golden_mono_f64.inc tests/golden_mono_f32.inc tests/golden_mono_max64.inc tests/golden_fatality.inc tests/golden_mono_fatality.inc $(BUILD)/liblxsrc.a
 	$(CC) $(CFLAGS_ALL) -Itests $< $(BUILD)/liblxsrc.a -o $@ $(LDLIBS)
 
 $(BUILD)/lxsrc_bench$(EXE): bench/lxsrc_bench.c $(BUILD)/liblxsrc.a

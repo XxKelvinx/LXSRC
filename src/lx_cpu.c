@@ -153,7 +153,7 @@ const lx_kernels *lx_kernels_for(int cpu)
 
 const char *lxsrc_build_info(void)
 {
-    return "LXSRC 1.5.0, "
+    return "LXSRC 1.6.0, "
 #ifdef LXSRC_F32
         "float32 transforms"
 #else

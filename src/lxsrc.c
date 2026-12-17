@@ -70,7 +70,10 @@ typedef lxfft_real real;
 /* fatality: early release of the band edge. The group delay falls from 0 to -ADVANCE_MS in a Gaussian step
  * centred CENTRE_HZ below the Nyquist frequency (standard deviation SIGMA_HZ): the last few dozen Hz leave the
  * filter up to ADVANCE_MS early, so the ringing of the band edge sits before the event instead of around it.
- * The magnitude is untouched; below about CENTRE_HZ + 5 SIGMA_HZ under Nyquist the phase is zero. */
+ * The magnitude is untouched; below about CENTRE_HZ + 5 SIGMA_HZ under Nyquist the phase is zero.
+ * 1.6: only when downsampling. Upsampling has no aliasing to hide at the band edge, and there the advance only
+ * moves tones just below the input Nyquist frequency in time (the 22 kHz hold of the site's 44.1 -> 48 kHz sweep
+ * arrived up to 40 ms early); upsampling keeps the filter linear phase, as the ideal one. */
 #ifndef LXSRC_FAT_ADVANCE_MS
 #define LXSRC_FAT_ADVANCE_MS 63.7
 #endif
@@ -92,9 +95,11 @@ struct lxsrc {
     long long tin, tout;                /* total frames in / out */
     int profile, out64;                 /* LXSRC_PROFILE_*, 1 = 64-bit output allowed (profile "max 64 bit") */
     int ch;                             /* 1 = mono, 2 = stereo */
+    int fat;                            /* 1.6: complex H (phase advance at the band edge), complex transforms also
+                                           for mono: profiles "max 64 bit" (block_fat()) and "fatality" (block_dd()) */
     int dd;                             /* 1.5: profile "fatality", double-double transforms (block_dd()) */
     int ddsimd;                         /* lane variant of the DD transforms (LX_DD_SIMD_*), same bits as scalar */
-    double *Hq;                         /* fatality: imaginary part of H per bin (NULL = zero phase) */
+    double *Hq;                         /* imaginary part of H per bin (NULL = zero phase) */
     lx_ddfft *dfw, *dbw;                /* DD plans: complex, Nin and Nout points, for mono and stereo */
     double *wd;                         /* DD path: window without the 1/Nin factor (1 in the core) */
 };
@@ -104,12 +109,12 @@ enum { T_F32 = 0, T_F64 = 1 };          /* sample types of the internal entry po
 
 /* Lengths of the work buffers in reals. Stereo: one complex sequence of Nin / Nout values. Mono: the real block
  * packed into Nin/2 (Nout/2) complex values; the scratch also holds the half spectrum Y[0 .. Nout/2]. */
-static long zi_len(const lxsrc *s) { return s->dd ? 4 * s->Nin : s->ch == 2 ? 2 * s->Nin : s->Nin; }
-static long zo_len(const lxsrc *s) { return s->dd ? 4 * s->Nout : s->ch == 2 ? 2 * s->Nout : s->Nout; }
+static long zi_len(const lxsrc *s) { return s->dd ? 4 * s->Nin : s->fat ? 2 * s->Nin : s->ch == 2 ? 2 * s->Nin : s->Nin; }
+static long zo_len(const lxsrc *s) { return s->dd ? 4 * s->Nout : s->fat ? 2 * s->Nout : s->ch == 2 ? 2 * s->Nout : s->Nout; }
 static long wk_len(const lxsrc *s)
 {
     const long m = s->Nin > s->Nout ? s->Nin : s->Nout;
-    return s->dd ? 4 * m : s->ch == 2 ? 2 * m : m + 2;
+    return s->dd ? 4 * m : s->fat ? 2 * m : s->ch == 2 ? 2 * m : m + 2;
 }
 
 /* e^{sign 2 pi i k / n} in double, rounded once to real (the same construction as the FFT twiddles) */
@@ -242,13 +247,14 @@ static int smooth5(long n)                /* n = 2^a 3^b 5^c with a >= 1 */
  * smooth: block length n = the smallest even 2^a 3^b 5^c that fits, instead of the next power of two (less
  * latency and memory for long guards; the FFT has fast radix-3/5 stages). */
 static lxsrc *create_impl(long fi, long fo, const lxsrc_cfg *cfg, long edge_div, int smooth, int ch, double kbeta,
-                          int dd)
+                          int fat, int dd)
 {
     if (fi <= 0 || fo <= 0 || (ch != 1 && ch != 2)) return NULL;
     if (dd && !lx_dd_available()) return NULL;
     lxsrc *s = calloc(1, sizeof *s);
     if (!s) return NULL;
-    s->ch = ch; s->dd = dd;
+    s->ch = ch; s->fat = fat || dd; s->dd = dd;
+    fat = s->fat;
     double fn = 0.5 * (double)(fi < fo ? fi : fo);
     double fp = cfg && cfg->passband_hz > 0 ? cfg->passband_hz : fn - LXSRC_DEFAULT_TRANSITION_HZ;
     if (!(fp > 0 && fp < fn)) { free(s); return NULL; }
@@ -275,22 +281,26 @@ static lxsrc *create_impl(long fi, long fo, const lxsrc_cfg *cfg, long edge_div,
     s->zo = LX_ALLOC(sizeof(real) * (size_t)zo_len(s));
     s->wk = LX_ALLOC(sizeof(real) * (size_t)wk_len(s));
     s->buf = calloc((size_t)ch * (size_t)s->Nin, sizeof(double));
-    if (ch == 1 && !dd) { s->tf = LX_ALLOC(sizeof(real) * 2 * s->K); s->tb = LX_ALLOC(sizeof(real) * 2 * P); }
+    if (ch == 1 && !fat) { s->tf = LX_ALLOC(sizeof(real) * 2 * s->K); s->tb = LX_ALLOC(sizeof(real) * 2 * P); }
     if (dd) s->wd = malloc(sizeof(double) * (size_t)s->Nin);
     s->profile = cfg ? LXSRC_PROFILE_CUSTOM : LXSRC_PROFILE_DEFAULT;
     s->kern = lx_kernels_for(LXSRC_CPU_AUTO);
-    if (!s->w2 || !s->Hp2 || !s->Hn2 || !s->zi || !s->zo || !s->wk || !s->buf || (ch == 1 && !dd && (!s->tf || !s->tb))
+    if (!s->w2 || !s->Hp2 || !s->Hn2 || !s->zi || !s->zo || !s->wk || !s->buf || (ch == 1 && !fat && (!s->tf || !s->tb))
         || (dd && !s->wd)) {
         lxsrc_destroy(s); return NULL;
     }
+#ifdef LXSRC_F32
+    if (fat) { lxsrc_destroy(s); return NULL; }                            /* needs the double build */
+#endif
     if (dd) {
         s->ddsimd = lx_dd_simd_for(s->kern->id);
         s->dfw = lx_ddfft_create((size_t)s->Nin, -1);
         s->dbw = lx_ddfft_create((size_t)s->Nout, +1);
         if (!s->dfw || !s->dbw) { lxsrc_destroy(s); return NULL; }
     } else {
-        s->fw = FFT_MAKE(s->Nin / (3 - ch), s->zi, -1, s->kern->id);
-        s->bw = FFT_MAKE(s->Nout / (3 - ch), s->zo, +1, s->kern->id);
+        const long pk = fat ? 1 : 3 - ch;                                  /* mono packs two real values per complex one */
+        s->fw = FFT_MAKE(s->Nin / pk, s->zi, -1, s->kern->id);
+        s->bw = FFT_MAKE(s->Nout / pk, s->zo, +1, s->kern->id);
         if (!s->fw || !s->bw) { lxsrc_destroy(s); return NULL; }
     }
 
@@ -304,7 +314,7 @@ static lxsrc *create_impl(long fi, long fo, const lxsrc_cfg *cfg, long edge_div,
         else s->w2[i] = (real)w;
     }
     double *ht = NULL, *ut = NULL;
-    const double kgap = dd ? LXSRC_FAT_GAP_HZ : 0.0;                       /* fatality: stop band starts below fn */
+    const double kgap = fat ? LXSRC_FAT_GAP_HZ : 0.0;                       /* fatality: stop band starts below fn */
     long k0 = s->K, nt = 0;                                                /* bins k0 .. k0+nt-1 inside the taper */
     if (kbeta > 0) {
         for (long k = 0; k < s->K; k++) if ((double)k * fi / s->Nin > fp) { k0 = k; break; }
@@ -326,7 +336,7 @@ static lxsrc *create_impl(long fi, long fo, const lxsrc_cfg *cfg, long edge_div,
         if (k > 0 && ch == 2) { long j = s->K - 1 - k; s->Hn2[2 * j] = s->Hn2[2 * j + 1] = h; }   /* bins -K+1..-1 ascending */
     }
     free(ht); free(ut);
-    if (dd && LXSRC_FAT_ADVANCE_MS != 0.0) {                               /* H = |H| e^{i phase}: Hp2 real part, Hq imaginary */
+    if (fat && LXSRC_FAT_ADVANCE_MS != 0.0 && fo < fi) {          /* H = |H| e^{i phase}: Hp2 real part, Hq imaginary */
         s->Hq = calloc((size_t)s->K, sizeof(double));
         if (!s->Hq) { lxsrc_destroy(s); return NULL; }
         for (long k = 0; k < s->K; k++) {
@@ -344,7 +354,7 @@ static lxsrc *create_impl(long fi, long fo, const lxsrc_cfg *cfg, long edge_div,
             if (fabs((double)s->Hp2[2 * k]) < 0x1p-300) s->Hp2[2 * k] = s->Hp2[2 * k + 1] = 0.0;
             if (s->Hq && fabs(s->Hq[k]) < 0x1p-300) s->Hq[k] = 0.0;
         }
-    if (ch == 1 && !dd) {
+    if (ch == 1 && !fat) {
         for (long k = 0; k < s->K; k++) unit_tw(k, s->Nin, -1, s->tf + 2 * k);
         for (long k = 0; k < P; k++) unit_tw(k, s->Nout, +1, s->tb + 2 * k);
     }
@@ -354,25 +364,26 @@ static lxsrc *create_impl(long fi, long fo, const lxsrc_cfg *cfg, long edge_div,
 
 static int norm_ch(int ch) { return ch == 0 ? 2 : ch; }   /* 0 = stereo; anything but 1 or 2 is refused later */
 
-lxsrc *lxsrc_create(long fi, long fo, const lxsrc_cfg *cfg) { return create_impl(fi, fo, cfg, 2, 0, 2, 0.0, 0); }
+lxsrc *lxsrc_create(long fi, long fo, const lxsrc_cfg *cfg) { return create_impl(fi, fo, cfg, 2, 0, 2, 0.0, 0, 0); }
 lxsrc *lxsrc_create_ch(long fi, long fo, const lxsrc_cfg *cfg, int channels)
 {
-    return create_impl(fi, fo, cfg, 2, 0, norm_ch(channels), 0.0, 0);
+    return create_impl(fi, fo, cfg, 2, 0, norm_ch(channels), 0.0, 0, 0);
 }
 
-/* Profile "max 64 bit": passband up to min(fs)/2 - 100 Hz (99.5 % of Nyquist at 44.1 kHz), guard of 40 taper
- * cycles (400 ms) and a short Hann edge (1/8 of the guard instead of 1/2), so the kernel residue at the block
- * edges stays near -210 dB even for full-level tones inside the taper (measured, see README). The short edge
- * keeps the flat part of the window longer for the same guard: about 20 dB less block-edge error than the
- * outer-half edge at the same latency. Its block length is 5-smooth instead of a power of two (see create_impl). */
+/* Profile "max 64 bit" (1.6): the filter of "fatality" (Kaiser taper 47.5 Hz, beta 27.1, early release of the
+ * band edge, see LXSRC_FAT_ADVANCE_MS) computed in double (block_fat()). Guard 20 taper cycles (421 ms): at
+ * 96 -> 44.1 kHz the block becomes 512 * 320 input frames, a power of two times the rate step, and its rounding
+ * noise keeps the site's impulse test at 99.81 % (other lengths: 99.68-99.75 %). Short Hann edge (1/8 of the
+ * guard), 5-smooth block length (see create_impl). Up to 1.5 this profile was linear phase with a Kaiser taper of
+ * 40 Hz (beta 32) and a guard of 400 ms. */
 #ifndef LXSRC_MAX64_TRANSITION_HZ
-#define LXSRC_MAX64_TRANSITION_HZ 40.0
+#define LXSRC_MAX64_TRANSITION_HZ 47.5
 #endif
 #ifndef LXSRC_MAX64_CYCLES
-#define LXSRC_MAX64_CYCLES 16.0
+#define LXSRC_MAX64_CYCLES 20.0
 #endif
 #ifndef LXSRC_MAX64_BETA
-#define LXSRC_MAX64_BETA 32.0
+#define LXSRC_MAX64_BETA 27.1
 #endif
 #ifndef LXSRC_MAX64_CORE
 #define LXSRC_MAX64_CORE 32768
@@ -381,9 +392,9 @@ lxsrc *lxsrc_create_ch(long fi, long fo, const lxsrc_cfg *cfg, int channels)
 #define LXSRC_MAX64_EDGE_DIV 8
 #endif
 /* Profile "fatality" (1.5): Kaiser taper 47.5 Hz, beta 27.1, early release of the band edge (see
- * LXSRC_FAT_ADVANCE_MS), transforms in double-double. The numbers come from a search against the Octave scripts of
- * src.hydrogenaudio.org (spectrogram + bandwidth, with the impulse test as a constraint); the guard of 0.4 s holds
- * the whole response: main lobe 0.18 s plus the advance. */
+ * LXSRC_FAT_ADVANCE_MS), transforms in double-double (block_dd()). The numbers come from a search against the
+ * Octave scripts of src.hydrogenaudio.org (spectrogram + bandwidth, with the impulse test as a constraint); the
+ * guard of 0.4 s holds the whole response: main lobe 0.18 s plus the advance. */
 #ifndef LXSRC_FAT_TRANSITION_HZ
 #define LXSRC_FAT_TRANSITION_HZ 47.5
 #endif
@@ -394,7 +405,8 @@ lxsrc *lxsrc_create_ch(long fi, long fo, const lxsrc_cfg *cfg, int channels)
 #define LXSRC_FAT_BETA 27.1
 #endif
 #ifndef LXSRC_FAT_CORE
-#define LXSRC_FAT_CORE LXSRC_MAX64_CORE
+#define LXSRC_FAT_CORE 196608              /* 1.6: longer blocks, less guard overhead (1.5: 32768, as max 64 bit);
+                                           the impulse test of the site gives 100 % with it (131072: 99.99 %) */
 #endif
 #ifndef LXSRC_FAT_EDGE_DIV
 #define LXSRC_FAT_EDGE_DIV LXSRC_MAX64_EDGE_DIV
@@ -437,9 +449,9 @@ lxsrc *lxsrc_create_profile_ch(long fi, long fo, int profile, int channels)
 #endif
     if (lxsrc_profile_cfg(profile, fi, fo, &c) != 0) return NULL;
     const int m64 = profile == LXSRC_PROFILE_MAX64, fat = profile == LXSRC_PROFILE_FATALITY;
-    lxsrc *s = fat ? create_impl(fi, fo, &c, LXSRC_FAT_EDGE_DIV, 1, norm_ch(channels), LXSRC_FAT_BETA, 1)
+    lxsrc *s = fat ? create_impl(fi, fo, &c, LXSRC_FAT_EDGE_DIV, 1, norm_ch(channels), LXSRC_FAT_BETA, 1, 1)
                    : create_impl(fi, fo, &c, m64 ? LXSRC_MAX64_EDGE_DIV : 2, m64, norm_ch(channels),
-                                 m64 ? LXSRC_MAX64_BETA : 0.0, 0);
+                                 m64 ? LXSRC_MAX64_BETA : 0.0, m64, 0);
     if (!s) return NULL;
     s->profile = profile;
     s->out64 = m64 || fat;
@@ -541,6 +553,51 @@ static void block_mono(const lxsrc *s, const void *LX_RESTRICT xs, int xt, real 
     else K->to_float((float *)y, zo + s->Go, s->Lo);
 }
 
+/* Profiles "max 64 bit" and (in double-double, block_dd()) "fatality": the same map as block() with a complex H
+ * (the early release of the band edge), in double.
+ * Mono puts the channel into the real part and zero into the imaginary part of the complex transforms; stereo
+ * packs left and right as in block(). Plain C loops around the FFTs, so every CPU path gives the same bits.
+ * The rounding noise of double is far below anything the profile is measured with except the site's impulse
+ * test, which it passes at 99.81 % (fatality in double-double: 100 %). */
+#ifndef LXSRC_F32
+static void block_fat(const lxsrc *s, const void *LX_RESTRICT xs, int xt, double *LX_RESTRICT z,
+                      double *LX_RESTRICT o, double *LX_RESTRICT wk, void *LX_RESTRICT y, int yt)
+{
+    const long N = s->Nin, M = s->Nout, K = s->K, ch = s->ch;
+    for (long i = 0; i < N; i++) {
+        double l, r;
+        if (xt == T_F64) { const double *x = (const double *)xs; l = x[ch * i]; r = ch == 2 ? x[2 * i + 1] : 0.0; }
+        else { const float *x = (const float *)xs; l = x[ch * i]; r = ch == 2 ? x[2 * i + 1] : 0.0f; }
+        const double w = s->w2[ch == 2 ? 2 * i : i];
+        z[2 * i] = w * l; z[2 * i + 1] = w * r;
+    }
+    FFT_EXEC(s->fw, z, wk);
+    memset(o, 0, sizeof(double) * 2 * (size_t)M);
+    for (long k = 0; k < K; k++) {                                          /* H(-f) = conj H(f) */
+        const double hr = s->Hp2[2 * k], hq = s->Hq ? s->Hq[k] : 0.0;
+        const double ar = z[2 * k], ai = z[2 * k + 1];
+        o[2 * k] = ar * hr - ai * hq; o[2 * k + 1] = ar * hq + ai * hr;
+        if (k > 0) {
+            const long j = N - k, m = M - k;
+            const double br = z[2 * j], bi = z[2 * j + 1];
+            o[2 * m] = br * hr + bi * hq; o[2 * m + 1] = bi * hr - br * hq;
+        }
+    }
+    FFT_EXEC(s->bw, o, wk);
+    for (long i = 0; i < s->Lo; i++) {
+        const long t = 2 * (s->Go + i);
+        if (yt == T_F64) {
+            double *v = (double *)y;
+            if (ch == 2) { v[2 * i] = o[t]; v[2 * i + 1] = o[t + 1]; } else v[i] = o[t];
+        } else {
+            float *v = (float *)y;
+            if (ch == 2) { v[2 * i] = (float)o[t]; v[2 * i + 1] = (float)o[t + 1]; } else v[i] = (float)o[t];
+        }
+    }
+}
+#endif
+
+#ifndef LXSRC_F32
 /* Profile "fatality" (1.5): the same map as block(), in double-double (lx_dd.c). The windowed input is exact
  * (product of two doubles as DD); the spectrum is multiplied by the double taper H, the 1/Nin is a DD division at
  * the end, and each output sample is rounded once to double. Mono puts the channel into the real part and zero
@@ -592,11 +649,16 @@ static void block_dd(const lxsrc *s, const void *LX_RESTRICT xs, int xt, double 
         }
     }
 }
+#endif
 
 static void run_block(const lxsrc *s, const void *xs, int xt, real *zi, real *zo, real *wk, void *y, int yt)
 {
+#ifndef LXSRC_F32
     if (s->dd) block_dd(s, xs, xt, (double *)zi, (double *)zo, (double *)wk, y, yt);
-    else if (s->ch == 2) block(s, xs, xt, zi, zo, wk, y, yt);
+    else if (s->fat) block_fat(s, xs, xt, zi, zo, wk, y, yt);
+    else
+#endif
+    if (s->ch == 2) block(s, xs, xt, zi, zo, wk, y, yt);
     else block_mono(s, xs, xt, zi, zo, wk, y, yt);
 }
 
@@ -622,10 +684,16 @@ static long push_any(lxsrc *s, const void *x, int xt, long nin, void *y, int yt)
     return made;
 }
 
+/* Output frames for n input frames: n p / q rounded to the nearest integer (1.6; before: rounded down). Output
+ * frame k sits at input position k q / p; rounding keeps every frame inside the input span [0, n) and drops none
+ * that is nearer to it than half a frame, so a file cut into pieces joins with at most half an output frame of
+ * timing error at each cut (rounding down: up to one frame early). */
+static long long out_count(long long n, long p, long q) { return (2 * n * p + q) / (2 * (long long)q); }
+
 static long flush_any(lxsrc *s, void *y, int yt)
 {
     /* 64-bit: tin * p overflows a 32-bit long after a few minutes at 44.1 -> 48 kHz (Windows has 32-bit long) */
-    const long long target = s->tin * s->p / s->q;
+    const long long target = out_count(s->tin, s->p, s->q);
     const long ch = s->ch;
     long made = 0;
     while (s->tout + made < target) {
@@ -649,7 +717,7 @@ long lxsrc_push_f64_f64(lxsrc *s, const double *x, long nin, double *y)
 long lxsrc_flush(lxsrc *s, float *y) { return flush_any(s, y, T_F32); }
 long lxsrc_flush_f64(lxsrc *s, double *y) { return s && s->out64 ? flush_any(s, y, T_F64) : -1; }
 
-long lxsrc_offline_frames(const lxsrc *s, long nin) { return (long)((long long)nin * s->p / s->q); }
+long lxsrc_offline_frames(const lxsrc *s, long nin) { return (long)out_count(nin, s->p, s->q); }
 long lxsrc_offline_blocks(const lxsrc *s, long nin) { return (lxsrc_offline_frames(s, nin) + s->Lo - 1) / s->Lo; }
 
 static void range_any(const lxsrc *s, const void *x, int xt, long nin, void *y, int yt, long b0, long b1)

@@ -2,7 +2,7 @@
 /* LXSRC self test. Needs no input files; all signals are synthetic.
  *
  * Checks
- *   1. output length: offline and streaming give floor(N_in * fs_out / fs_in) frames
+ *   1. output length: offline and streaming give N_in * fs_out / fs_in frames, rounded to the nearest integer
  *   2. streaming (random chunk sizes, also single frames) == offline == multi-thread == hand-split ranges, bitwise
  *   3. every CPU path this machine has gives the same bits as the generic C path
  *   4. golden hashes: the output bits match the reference values recorded for this precision, so builds on other
@@ -18,7 +18,9 @@
  *      signal in both channels (not bit-identical by design: the number of differing samples and the largest
  *      difference are reported, the difference must stay at the rounding level); mono accuracy in 5.
  *   9. profile "fatality" (1.5, double build): checks 7 and 8 again for its double-double transforms, with its own
- *      golden hashes; the lane variant of the transforms (AVX2) must give the bits of the generic path
+ *      golden hashes; the lane variant of the transforms (AVX2) must give the bits of the generic path. Since 1.6
+ *      "max 64 bit" has the same complex filter in double (mono: the channel in the real part of complex
+ *      transforms, compared with the stereo left channel at the rounding level).
  *
  * Exit code 0 = all passed. Options: -v (verbose, print hashes), -q (quick: skip the accuracy part). */
 #include "lxsrc.h"
@@ -29,6 +31,9 @@
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
+
+/* output frames for n input frames: n fo / fi rounded to the nearest integer (1.6; before: floor) */
+#define OLEN(n, fo, fi) ((long)((2 * (long long)(n) * (fo) + (fi)) / (2 * (long long)(fi))))
 
 static int fails = 0, verbose = 0;
 #define CHECK(cond, ...) do { if (!(cond)) { fails++; printf("FAIL: "); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -135,7 +140,7 @@ static void test_consistency(void)
         const long n = P.fi * 3 + 12345;                       /* ~3 s, odd length */
         float *x = malloc(sizeof(float) * 2 * (size_t)n);
         noise_signal(x, n, 7u + (unsigned)ci);
-        const long expect = (long)((long long)n * P.fo / P.fi);
+        const long expect = OLEN(n, P.fo, P.fi);
         const size_t cap = 2 * (size_t)expect + 64;
         float *ref = calloc(cap, sizeof(float)), *y = calloc(cap, sizeof(float));
         unsigned long long h0 = 0;
@@ -213,7 +218,7 @@ static void test_accuracy(void)
         const double amp[6] = { 0.2, 0.15, 0.12, 0.1, 0.1, 0.08 };
         const long n = P.fi * 4;
         float *x = malloc(sizeof(float) * 2 * (size_t)n);
-        const long nout = (long)((long long)n * P.fo / P.fi);
+        const long nout = OLEN(n, P.fo, P.fi);
         float *y = malloc(sizeof(float) * 2 * (size_t)nout);
         /* passband tones: L gets all six, R gets them with other phases */
         for (long i = 0; i < n; i++) {
@@ -340,7 +345,7 @@ static void test_input64(void)
         const pair P = cases_in64[ci];
         const lxsrc_cfg c = mkcfg(P.fi, P.fo, P.mode);
         const long n = P.fi * 2 + 777;
-        const long expect = (long)((long long)n * P.fo / P.fi);
+        const long expect = OLEN(n, P.fo, P.fi);
         const size_t cap = 2 * (size_t)expect + 64;
         float *xf = malloc(sizeof(float) * 2 * (size_t)n);
         double *xd = malloc(sizeof(double) * 2 * (size_t)n);
@@ -422,7 +427,7 @@ static void test_max64(int quick)
     for (int ci = 0; ci < NMAX64; ci++) {
         const pair P = cases_max64[ci];
         const long n = P.fi * 3 + 4321;
-        const long expect = (long)((long long)n * P.fo / P.fi);
+        const long expect = OLEN(n, P.fo, P.fi);
         const size_t cap = 2 * (size_t)expect + 64;
         double *x = malloc(sizeof(double) * 2 * (size_t)n);
         double *ref = calloc(cap, sizeof(double)), *y = calloc(cap, sizeof(double));
@@ -486,7 +491,7 @@ static void test_max64(int quick)
         const double amp[6] = { 0.2, 0.15, 0.12, 0.1, 0.1, 0.08 };
         const long n = P.fi * 4;
         double *x = malloc(sizeof(double) * 2 * (size_t)n);
-        const long nout = (long)((long long)n * P.fo / P.fi);
+        const long nout = OLEN(n, P.fo, P.fi);
         double *y = malloc(sizeof(double) * 2 * (size_t)nout);
         for (long i = 0; i < n; i++) {
             double l = 0, r = 0;
@@ -550,7 +555,7 @@ static void test_fatality(int quick)
     for (int ci = 0; ci < NFAT; ci++) {
         const pair P = cases_fat[ci];
         const long n = P.fi * 3 + 4321;
-        const long expect = (long)((long long)n * P.fo / P.fi);
+        const long expect = OLEN(n, P.fo, P.fi);
         const size_t cap = 2 * (size_t)expect + 64;
         double *x = malloc(sizeof(double) * 2 * (size_t)n);
         double *ref = calloc(cap, sizeof(double)), *y = calloc(cap, sizeof(double));
@@ -614,7 +619,7 @@ static void test_fatality(int quick)
         const double amp[6] = { 0.2, 0.15, 0.12, 0.1, 0.1, 0.08 };
         const long n = P.fi * 4;
         double *x = malloc(sizeof(double) * 2 * (size_t)n);
-        const long nout = (long)((long long)n * P.fo / P.fi);
+        const long nout = OLEN(n, P.fo, P.fi);
         double *y = malloc(sizeof(double) * 2 * (size_t)nout);
         for (long i = 0; i < n; i++) {
             double l = 0, r = 0;
@@ -771,7 +776,7 @@ static void test_mono(void)
         const pair P = cases_mono[ci];
         const lxsrc_cfg c = mkcfg(P.fi, P.fo, P.mode);
         const long n = P.fi * 3 + 999;
-        const long expect = (long)((long long)n * P.fo / P.fi);
+        const long expect = OLEN(n, P.fo, P.fi);
         const size_t cap = (size_t)expect + 64;
         float *xs = malloc(sizeof(float) * 2 * (size_t)n), *x = malloc(sizeof(float) * (size_t)n);
         double *xd = malloc(sizeof(double) * (size_t)n);
@@ -870,7 +875,7 @@ static void test_mono_max64(void)
     for (int ci = 0; ci < NMONO64; ci++) {
         const pair P = cases_mono64[ci];
         const long n = P.fi * 3 + 4321;
-        const long expect = (long)((long long)n * P.fo / P.fi);
+        const long expect = OLEN(n, P.fo, P.fi);
         const size_t cap = (size_t)expect + 64;
         double *xs = malloc(sizeof(double) * 2 * (size_t)n), *x = malloc(sizeof(double) * (size_t)n);
         double *ref = calloc(cap, sizeof(double)), *y = calloc(cap, sizeof(double)), *ys = calloc(2 * cap, sizeof(double));
@@ -929,6 +934,7 @@ static void test_mono_max64(void)
 static const pair cases_monofat[] = { { 44100, 48000, 3 }, { 96000, 44100, 3 }, { 8000, 48000, 3 } };
 #define NMONOFAT ((int)(sizeof cases_monofat / sizeof cases_monofat[0]))
 static const unsigned long long golden_monofat[NMONOFAT] = {
+
 #include "golden_mono_fatality.inc"
 };
 
@@ -939,7 +945,7 @@ static void test_mono_fatality(void)
     for (int ci = 0; ci < NMONOFAT; ci++) {
         const pair P = cases_monofat[ci];
         const long n = P.fi * 3 + 4321;
-        const long expect = (long)((long long)n * P.fo / P.fi);
+        const long expect = OLEN(n, P.fo, P.fi);
         const size_t cap = (size_t)expect + 64;
         double *xs = malloc(sizeof(double) * 2 * (size_t)n), *x = malloc(sizeof(double) * (size_t)n);
         double *ref = calloc(cap, sizeof(double)), *y = calloc(cap, sizeof(double)), *ys = calloc(2 * cap, sizeof(double));
@@ -1017,7 +1023,7 @@ static void test_api(void)
     CHECK(lxsrc_push_f64_f64(s, dx, 64, dy) == -1, "64-bit output accepted without the max64 profile");
     CHECK(lxsrc_flush_f64(s, dy) == -1, "lxsrc_flush_f64 accepted without the max64 profile");
     CHECK(lxsrc_offline_range_f64_f64(s, dx, 64, dy, 0, 1) == -1, "range 64-bit output accepted without the max64 profile");
-    CHECK(lxsrc_push_f64(s, dx, 64, fy) == 0 && lxsrc_flush(s, fy) == (long)(64LL * 48000 / 44100), "f64 in / f32 out failed");
+    CHECK(lxsrc_push_f64(s, dx, 64, fy) == 0 && lxsrc_flush(s, fy) == OLEN(64, 48000, 44100), "f64 in / f32 out failed");
     lxsrc_destroy(s);
     lxsrc_cfg cc; memset(&cc, 0, sizeof cc); cc.passband_hz = 20000;
     s = lxsrc_create(44100, 48000, &cc);
@@ -1038,7 +1044,7 @@ static void test_api(void)
     CHECK(lxsrc_offline_f64_f64(48000, 44100, LXSRC_PROFILE_FATALITY, dx, 64, dy, 1) == -1, "fatality offline in a float32 build");
 #else
     s = lxsrc_create_profile(48000, 44100, LXSRC_PROFILE_MAX64);
-    CHECK(s && lxsrc_push_f64_f64(s, dx, 64, dy) == 0 && lxsrc_flush_f64(s, dy) == (long)(64LL * 44100 / 48000),
+    CHECK(s && lxsrc_push_f64_f64(s, dx, 64, dy) == 0 && lxsrc_flush_f64(s, dy) == OLEN(64, 44100, 48000),
           "max64 profile refuses 64-bit output");
     CHECK(!s || lxsrc_max_out(s, 0) <= 2000000, "max64 block larger than the test buffer");
     lxsrc_destroy(s);
@@ -1060,7 +1066,7 @@ static void test_api(void)
         CHECK(lxsrc_offline_f64_ch(44100, 48000, NULL, 3, dxx, 64, fo, 1) == -1, "lxsrc_offline_f64_ch accepted 3 channels");
         CHECK(lxsrc_offline_f64_f64_ch(44100, 48000, LXSRC_PROFILE_MAX64, 3, dxx, 64, dyy, 1) == -1, "lxsrc_offline_f64_f64_ch accepted 3 channels");
         CHECK(lxsrc_offline_f64_f64_ch(44100, 48000, LXSRC_PROFILE_DEFAULT, 1, dxx, 64, dyy, 1) == -1, "mono 64-bit output without max64");
-        CHECK(lxsrc_offline_ch(44100, 48000, NULL, 1, fx, 64, fo, 1) == (long)(64LL * 48000 / 44100), "mono offline length");
+        CHECK(lxsrc_offline_ch(44100, 48000, NULL, 1, fx, 64, fo, 1) == OLEN(64, 48000, 44100), "mono offline length");
         s = lxsrc_create_profile_ch(48000, 44100, LXSRC_PROFILE_SHORT, 1);
         CHECK(s && lxsrc_push_f64_f64(s, dxx, 64, dyy) == -1 && lxsrc_flush_f64(s, dyy) == -1, "mono short profile allows 64-bit output");
         lxsrc_destroy(s);

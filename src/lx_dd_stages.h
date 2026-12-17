@@ -42,13 +42,13 @@ static inline vdd vquick_two_sum(V a, V b)
     return r;
 }
 
+/* a + b, with an error below about 2^-104 (|a| + |b|) ("sloppy" addition: one two_sum of the high parts, the low
+ * parts added in double). That bound is relative to the operands, not to the sum, which is exactly the bound the
+ * error analysis of an FFT needs; 1.6: replaces the addition with two two_sums, 1.25 times as fast overall. */
 static inline vdd vdd_add(vdd a, vdd b)
 {
     vdd s = vtwo_sum(a.h, b.h);
-    const vdd t = vtwo_sum(a.l, b.l);
-    s.l = v_add(s.l, t.h);
-    s = vquick_two_sum(s.h, s.l);
-    s.l = v_add(s.l, t.l);
+    s.l = v_add(s.l, v_add(a.l, b.l));
     return vquick_two_sum(s.h, s.l);
 }
 
@@ -65,9 +65,21 @@ static inline vdd vdd_mul(vdd a, vdd b)
 
 static inline vcdd vcadd(vcdd a, vcdd b) { vcdd z = { vdd_add(a.r, b.r), vdd_add(a.i, b.i) }; return z; }
 static inline vcdd vcsub(vcdd a, vcdd b) { vcdd z = { vdd_sub(a.r, b.r), vdd_sub(a.i, b.i) }; return z; }
+/* a b - c d (minus) or a b + c d in one step: two exact products, one two_sum of their high parts, all error
+ * terms added in double, one renormalisation (1.6; before: two DD products and a DD addition) */
+static inline vdd vdot2(vdd a, vdd b, vdd c, vdd d, int minus)
+{
+    vdd p, q;
+    v_two_prod(a.h, b.h, &p.h, &p.l);
+    v_two_prod(c.h, d.h, &q.h, &q.l);
+    const V ea = v_add(v_mul(a.h, b.l), v_mul(a.l, b.h)), ec = v_add(v_mul(c.h, d.l), v_mul(c.l, d.h));
+    vdd s = minus ? vtwo_sum(p.h, v_neg(q.h)) : vtwo_sum(p.h, q.h);
+    s.l = v_add(s.l, minus ? v_add(v_sub(p.l, q.l), v_sub(ea, ec)) : v_add(v_add(p.l, q.l), v_add(ea, ec)));
+    return vquick_two_sum(s.h, s.l);
+}
 static inline vcdd vcmul(vcdd a, vcdd b)
 {
-    vcdd z = { vdd_sub(vdd_mul(a.r, b.r), vdd_mul(a.i, b.i)), vdd_add(vdd_mul(a.r, b.i), vdd_mul(a.i, b.r)) };
+    vcdd z = { vdot2(a.r, b.r, a.i, b.i, 1), vdot2(a.r, b.i, a.i, b.r, 0) };
     return z;
 }
 static inline vcdd vcmul_r(vcdd a, vdd c) { vcdd z = { vdd_mul(a.r, c), vdd_mul(a.i, c) }; return z; }

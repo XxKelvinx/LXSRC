@@ -19,7 +19,7 @@ extern "C" {
 #endif
 
 #define LXSRC_VERSION_MAJOR 1
-#define LXSRC_VERSION_MINOR 5
+#define LXSRC_VERSION_MINOR 6
 #define LXSRC_VERSION_PATCH 0
 #define LXSRC_HAVE_CPU_API 1
 #define LXSRC_HAVE_F64_API 1
@@ -38,7 +38,7 @@ lxsrc *lxsrc_create(long fs_in, long fs_out, const lxsrc_cfg *cfg);
 void   lxsrc_destroy(lxsrc *s);                       /* NULL is allowed */
 /* Pushes nin frames, writes the finished frames to y (room: lxsrc_max_out(s, nin) frames). Returns their count. */
 long   lxsrc_push(lxsrc *s, const float *x, long nin, float *y);
-/* Ends the stream; total output = floor(N_in * fs_out / fs_in). y needs room for lxsrc_max_out(s, 0) frames. */
+/* Ends the stream; total output = N_in * fs_out / fs_in rounded to the nearest integer (1.6; before: floor). y needs room for lxsrc_max_out(s, 0) frames. */
 long   lxsrc_flush(lxsrc *s, float *y);
 long   lxsrc_latency_in(const lxsrc *s);              /* input frames between push and output */
 long   lxsrc_max_out(const lxsrc *s, long nin);
@@ -46,8 +46,9 @@ long   lxsrc_max_out(const lxsrc *s, long nin);
 void   lxsrc_dimensions(const lxsrc *s, long *window, long *guard, long *core);
 
 /* Profiles. lxsrc_create(fs_in, fs_out, NULL) is LXSRC_PROFILE_DEFAULT; lxsrc_create() with an own cfg gives
- * LXSRC_PROFILE_CUSTOM. Only LXSRC_PROFILE_MAX64 and LXSRC_PROFILE_FATALITY (1.5: double-double transforms, phase
- * advance at the band edge, see README) allow 64-bit output; neither exists in -DLXSRC_F32 builds
+ * LXSRC_PROFILE_CUSTOM. Only LXSRC_PROFILE_MAX64 and LXSRC_PROFILE_FATALITY allow 64-bit output;
+ * since 1.6 both use the same complex filter (Kaiser taper 47.5 Hz with a phase advance at the band edge, see
+ * README), MAX64 in double, FATALITY in double-double; neither exists in -DLXSRC_F32 builds
  * (lxsrc_create_profile() returns NULL there). */
 enum { LXSRC_PROFILE_CUSTOM = -1, LXSRC_PROFILE_DEFAULT = 0, LXSRC_PROFILE_SHORT = 1, LXSRC_PROFILE_MAX = 2,
        LXSRC_PROFILE_MAX64 = 3, LXSRC_PROFILE_FATALITY = 4 };

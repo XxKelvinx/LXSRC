@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.16)
-project(lxsrc VERSION 1.5.0 LANGUAGES C)
+project(lxsrc VERSION 1.6.0 LANGUAGES C)
 
 option(LXSRC_F32 "Single-precision transforms (faster, about 135 dB)" OFF)
 option(LXSRC_GENERIC_ONLY "Build only the portable C path (no SIMD variants)" OFF)
@@ -83,7 +83,7 @@ if(LXSRC_BUILD_TOOL)
   if(WIN32)
     target_link_libraries(lxsrc_tool PRIVATE shell32)
   else()
-    target_link_libraries(lxsrc_tool PRIVATE m)
+    target_link_libraries(lxsrc_tool PRIVATE m Threads::Threads)
     target_link_libraries(lxio_fuzz PRIVATE m)
   endif()
   if(NOT MSVC)

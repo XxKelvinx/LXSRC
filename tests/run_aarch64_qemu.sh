@@ -17,6 +17,6 @@ for prec in f64 f32; do
   echo "== AArch64 $prec, generic only"; qemu-aarch64 "$OUT/lxsrc_selftest_${prec}_generic_only" -q
 done
 # the command-line tool and the reader fuzz harness (tests/check_readers.py --runner "qemu-aarch64" checks them)
-$CC $FLAGS -Itools tools/lxsrc_tool.c tools/lxio_flac.c tools/lxio_pcm.c $SRC -o "$OUT/lxsrc" -lm
+$CC $FLAGS -Itools tools/lxsrc_tool.c tools/lxio_flac.c tools/lxio_pcm.c $SRC -o "$OUT/lxsrc" -lm -lpthread
 $CC $FLAGS -Itools tests/lxio_fuzz.c tools/lxio_flac.c tools/lxio_pcm.c -o "$OUT/lxio_fuzz" -lm
 echo "== AArch64 tool"; qemu-aarch64 "$OUT/lxsrc" --version

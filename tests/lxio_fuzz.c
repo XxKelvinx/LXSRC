@@ -61,6 +61,9 @@ static void guard_free(guarded *g)
 }
 
 static long ok_count = 0, refused = 0;
+/* every other decode asks for room around the audio (as the tool does for its edge extrapolation); the room is
+ * written below, so a reader that gives less than it reports damages the heap */
+static size_t some_room(const struct lxio_pcm *pcm, void *user) { (void)user; return 5 + pcm->rate % 11; }
 static void try_decode(const unsigned char *src, size_t n)
 {
     guarded g;
@@ -70,8 +73,13 @@ static void try_decode(const unsigned char *src, size_t n)
     if (n) memcpy(p, src, n);
     lxio_pcm pcm;
     memset(&pcm, 0, sizeof pcm);
+    static unsigned flip = 0;
+    if (++flip & 1) pcm.room = some_room;
     if (lxio_decode(p, n, &pcm) == 0) {
         ok_count++;
+        const size_t room = pcm.pad * (size_t)pcm.channels, count = pcm.frames * (size_t)pcm.channels;
+        if (pcm.room && pcm.pad != some_room(&pcm, NULL)) { fprintf(stderr, "lxio_fuzz: room %u not given\n", (unsigned)pcm.pad); exit(4); }
+        if (room) { memset(pcm.x - room, 0x55, room * sizeof(double)); memset(pcm.x + count, 0x55, room * sizeof(double)); }
         double acc = 0;                                 /* touch the samples */
         for (size_t i = 0; i < pcm.frames * (size_t)pcm.channels; i++) acc += pcm.x[i];
         if (acc != acc) ok_count += 0;

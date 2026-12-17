@@ -19,6 +19,7 @@ typedef struct {
     int64_t *work;           /* channels * 65536 samples */
     double *out;
     size_t n, cap;           /* values in out */
+    size_t front;            /* values of room before the audio (pcm->room) */
 } flac_ctx;
 
 static void bad(flac_ctx *c, const char *what)
@@ -401,7 +402,7 @@ static void decode_frames(flac_ctx *c, const uint8_t *d, size_t size, size_t pos
     }
     if (info->total) {
         if (done < info->total) bad(c, "the file is shorter than its header says (truncated)");
-        c->n = (size_t)info->total * (size_t)nch;
+        c->n = c->front + (size_t)info->total * (size_t)nch;
     }
 }
 
@@ -447,6 +448,10 @@ int lxio_decode_flac(const uint8_t *d, size_t size, lxio_pcm *pcm)
     pcm->channels = info.channels;
     pcm->bits = info.bps;
     pcm->is_float = 0;
+    const size_t pad = lxio_room(pcm);
+    ctx->front = pad * (size_t)info.channels;
+    out_reserve(ctx, ctx->front);
+    ctx->n = ctx->front;
     if (info.total) {
         if (info.total > ((uint64_t)1 << 36)) bad(ctx, "damaged STREAMINFO block");
         /* the header is not trusted with more memory than the file could plausibly fill */
@@ -458,8 +463,12 @@ int lxio_decode_flac(const uint8_t *d, size_t size, lxio_pcm *pcm)
     if (!ctx->work) bad(ctx, "out of memory");
     decode_frames(ctx, d, size, pos, &info);
     free(ctx->work);
-    pcm->x = ctx->out;
-    pcm->frames = ctx->n / (size_t)info.channels;
+    ctx->work = NULL;
+    out_reserve(ctx, ctx->front);                       /* the room after the audio */
+    pcm->base = ctx->out;
+    pcm->pad = pad;
+    pcm->x = ctx->out + ctx->front;
+    pcm->frames = (ctx->n - ctx->front) / (size_t)info.channels;
     free(ctx);
     return 0;
 }

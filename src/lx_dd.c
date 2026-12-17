@@ -51,12 +51,10 @@ static inline dd two_prod(double a, double b)
     return r;
 }
 
-static inline dd dd_add(dd a, dd b)
+static inline dd dd_add(dd a, dd b)                      /* the "sloppy" addition of lx_dd_stages.h */
 {
-    dd s = two_sum(a.h, b.h), t = two_sum(a.l, b.l);
-    s.l += t.h;
-    s = quick_two_sum(s.h, s.l);
-    s.l += t.l;
+    dd s = two_sum(a.h, b.h);
+    s.l += a.l + b.l;
     return quick_two_sum(s.h, s.l);
 }
 
@@ -146,9 +144,17 @@ static inline cdd ld(const double *p) { cdd z = { { p[0], p[1] }, { p[2], p[3] }
 static inline void st(double *p, cdd z) { p[0] = z.r.h; p[1] = z.r.l; p[2] = z.i.h; p[3] = z.i.l; }
 static inline cdd cadd(cdd a, cdd b) { cdd z = { dd_add(a.r, b.r), dd_add(a.i, b.i) }; return z; }
 static inline cdd csub(cdd a, cdd b) { cdd z = { dd_sub(a.r, b.r), dd_sub(a.i, b.i) }; return z; }
+static inline dd dot2(dd a, dd b, dd c, dd d, int minus)          /* vdot2() of lx_dd_stages.h */
+{
+    const dd p = two_prod(a.h, b.h), q = two_prod(c.h, d.h);
+    const double ea = a.h * b.l + a.l * b.h, ec = c.h * d.l + c.l * d.h;
+    dd s = minus ? two_sum(p.h, -q.h) : two_sum(p.h, q.h);
+    s.l += minus ? (p.l - q.l) + (ea - ec) : (p.l + q.l) + (ea + ec);
+    return quick_two_sum(s.h, s.l);
+}
 static inline cdd cmul(cdd a, cdd b)
 {
-    cdd z = { dd_sub(dd_mul(a.r, b.r), dd_mul(a.i, b.i)), dd_add(dd_mul(a.r, b.i), dd_mul(a.i, b.r)) };
+    cdd z = { dot2(a.r, b.r, a.i, b.i, 1), dot2(a.r, b.i, a.i, b.r, 0) };
     return z;
 }
 

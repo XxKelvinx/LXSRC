@@ -1,5 +1,93 @@
 # Changelog
 
+## 1.6.0 - 2026-12-09
+
+1.5.1 was not released on its own; its changes (the streaming tool, below) are part of 1.6.0.
+
+### Profile "max 64 bit": the filter of "fatality" in double
+- "max 64 bit" now uses the filter of "fatality" (Kaiser taper 47.5 Hz, beta 27.1, early release of the band
+  edge) and computes it in double with complex transforms (mono with the channel in the real part, stereo packed
+  as before). Up to 1.5 it was linear phase with a Kaiser taper of 40 Hz (beta 32).
+- Guard 20 cycles of the taper (421 ms); latency 1266-1283 ms instead of 1200 ms. The impulse-frequency test of
+  src.hydrogenaudio.org measures the rounding noise of the impulse response (100 % at -338 dB); in double it
+  depends on the block length, and this guard (window 512 * 320 = 163840 input frames at 96 -> 44.1 kHz) gave
+  the best value of the lengths tried (99.81 %; others 99.68-99.75 %).
+- Result with the site's Octave scripts, float64 in and out: **99.86 %** Balanced (1.5: about 99.81 %).
+  Spectrogram 99.68 %, bandwidth 99.83 %, impulse frequency 99.81 %, aliasing, intermodulation, gapless, alias
+  rejection 100 %, delay 0, pre-ringing 16.64 %.
+- Speed about as in 1.5 (96 -> 44.1 kHz stereo, one thread: 505x in `lxsrc_bench`). Mono no longer runs at
+  twice the speed of stereo and is no longer bit-identical to the left channel of a stereo run (differences up
+  to 2.5e-16, -307 dB); every CPU path, chunk size and thread count still gives the same bits. New golden hashes.
+
+### Profile "fatality": twice as fast, same result
+- Cheaper double-double steps: an addition renormalises once instead of twice (one two_sum of the high parts,
+  the low parts added in double; error below about 2^-104 of the operands, the bound an FFT needs), and a
+  complex product is two exact products, one two_sum and one renormalisation per component instead of four DD
+  products and two DD additions. Scalar and AVX2 lanes still run the same operations (bit-identical).
+- Core blocks of 196608 output frames instead of 32768: the guards take a smaller part of each transform.
+  Latency 1.6-4.1 s instead of 1.2 s; memory per instance 46 MB at 44.1 <-> 48 kHz and 81 MB at
+  96 -> 44.1 kHz instead of 17 and 28 MB. With
+  131072 the impulse-frequency score of the site was 99.99 %, with 196608 100 %.
+- Result with the site's Octave scripts unchanged: **99.89 %** Balanced (99.8894; spectrogram 99.68 %, bandwidth
+  99.83 %, all others 100 %, delay 0, pre-ringing 16.64 %).
+- Speed, 96 -> 44.1 kHz stereo, one thread, AVX2: 80x -> 157x realtime (`lxsrc_bench`; 44.1 -> 48 kHz 124x ->
+  243x); the tool on 300 s of stereo 96 kHz WAV: 71x -> 137x on one core, 235x -> 345x with 23 threads.
+- New golden hashes.
+
+### "fatality" and "max 64 bit": linear phase when upsampling
+- The early release of the band edge is used only when downsampling. Upsampling has no aliasing to hide at the
+  band edge; there the advance only moved tones just below the input Nyquist frequency in time (the 22 kHz hold
+  of the upsampling suite of src.hydrogenaudio.org arrived up to 40 ms early). Upsampling is linear phase now,
+  as the ideal filter. Upsampling suite (44.1 -> 48 kHz) with the site's scripts: spectrogram 99.95 -> 99.99 %,
+  all other scores 100 % except the bandwidth score (about 99.47 % calibrated to the site's test noise) and the
+  impulse score of "max 64 bit" (99.61 %): about 99.90 % "Balanced" for fatality, 99.85 % for "max 64 bit".
+  Downsampling is unchanged (99.8894 % and 99.8643 %). New golden hashes for the upsampling cases.
+
+### Output length rounded to the nearest frame
+- Total output = N_in * fs_out / fs_in rounded to the nearest integer instead of rounded down, in
+  `lxsrc_flush*()`, `lxsrc_offline*()`, `lxsrc_offline_frames()` and the tool. Output frame k lies at input
+  position k * fs_in / fs_out, so tracks converted one by one and played back to back are off only by the
+  rounding of the length before them: rounding down made every following track start up to one output frame
+  early (gapless test of the HydrogenAudio comparison: 3287 frames at 96 kHz = 1509.97 at 44.1 kHz, 1.5 wrote
+  1509, the second file started 0.97 frames early), rounding gives at most half a frame (here 1510, 0.03 late).
+- The samples are unchanged; where the rounding goes up there is one more frame at the end. Checked against the
+  1.5 tool for "default" and the "max 64 bit" of 1.5 on the 11 input files of the comparison at 4 rates each:
+  identical up to the new last frame. The golden hashes change because the self test uses lengths where a frame is added.
+  `lxsrc_max_out()` is unchanged and still enough.
+
+### Tool: edge extrapolation could blow up (fix)
+- The linear prediction that continues each end of a file (1.4) grew without bound on some signals although
+  Burg's method is stable in exact arithmetic: on noise-free tones the coefficients beyond order 2 per tone were
+  fitted to rounding noise (gapless test files: continuation 1e5-1e15), and a sweep starting at 1 Hz (upsampling
+  suite of the HydrogenAudio comparison, 44.1 -> 48 kHz) made the whole output reach 1e136 with "max 64 bit" and
+  "fatality" (1.5 as well). Now the recursion stops once the fitted stretch is predicted to the rounding level,
+  and if the continuation still exceeds 8 times the peak of that stretch, the poles are pulled inward step by step
+  (or the end is continued with silence). The downsampling scores are unchanged (fatality 99.8894 %, max 64 bit
+  99.8643 %; gapless join error now -222 dB).
+
+### Tool: streaming (was 1.5.1)
+- **Streaming:** WAV and AIFF are read, converted and written at the same time. A reader thread decodes the
+  input into chunks, the worker threads (`-t`) convert groups of blocks as soon as their input is there, with
+  `lxsrc_offline_range_f64*()`, and the main thread writes the results in order. Memory stays bounded: chunks
+  nobody needs any more are reused, and the reader waits when it is far enough ahead. FLAC, `--decode` and a
+  conversion to the same rate still read the whole input first.
+- The streaming itself changes no byte: compared against the 1.5.0 tool (with the fix below) in 629 cases, all 119 reader variants of
+  `tests/check_readers.py --quick` with four settings each through stdin, 73 cases of WAV, FLAC and AIFF with
+  every profile and output format, and 80 cases with regular files as input (where the output is written while
+  the input is still being read); GCC and MSVC.
+- **Fix: the same edge extrapolation on every platform.** Its raised-cosine fade used libm's `cos()`, whose last
+  bit differs between glibc and the Windows runtime, so "max 64 bit" and "fatality" gave other bits on Linux
+  than on Windows for files that do not start and end in silence. The fade is now computed from +, * and /
+  only; the tool gives the same bytes on x86-64 Windows and on AArch64 Linux (qemu). This changes the last bits
+  of such files against 1.5.0 (by up to about 1e-15 of the fade, far below anything audible).
+- `lxio_locate()` and `lxio_span_decode()` in the readers: the position of the samples from the first bytes of a
+  WAV or AIFF file, with the same chunk rules as the whole-file readers.
+- Smaller things on the way: the readers can leave room around the audio (`lxio_pcm.room`) so the whole-file path
+  continues the edges in place instead of copying the signal; a regular file is read in one piece, a pipe with a
+  WAV or AIFF length in its header into a buffer of that size; vectorisable loops for little-endian float and
+  16/24/32-bit samples; float output of the same width is written without a per-sample conversion.
+  `tests/lxio_fuzz.c` asks for room on every other decode and writes into it.
+
 ## 1.5.0 - 2026-12-09
 
 1.4.0 was not released on its own; its changes (below) are part of 1.5.0.
